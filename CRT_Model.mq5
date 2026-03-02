@@ -21,6 +21,11 @@ input int     InpRSIPeriod           = 14;          // RSI period
 input ENUM_APPLIED_PRICE InpRSIPrice = PRICE_CLOSE;// RSI applied price
 input int     InpRSIOverbought       = 60;          // RSI SELL confirmation level (>=)
 input int     InpRSIOversold         = 40;          // RSI BUY confirmation level (<=)
+//--- news filter inputs
+input bool    EnableNewsFilter       = true;        // Enable high-impact USD news filter
+input int     PreNewsBuffer          = 15;          // Minutes before session window
+input int     PostNewsBuffer         = 15;          // Minutes after session window
+input ENUM_CALENDAR_EVENT_IMPORTANCE ImportanceLevel = CALENDAR_IMPORTANCE_HIGH; // Min importance
 
 //--- constants
 enum TradeDirection
@@ -102,6 +107,13 @@ struct SessionState
 
    // logging throttle
    datetime lastLoggedNYDate;
+
+   // news filter state
+   bool     newsBlocked;
+   bool     newsChecked;
+   bool     newsSkipLogged;
+   datetime newsBlockEventTimeNY;
+   string   newsBlockEventName;
   };
 
 SessionState gSessions[3];
@@ -418,6 +430,145 @@ bool GetNYTime(datetime server_time,datetime &ny_time)
   }
 
 //+------------------------------------------------------------------+
+//| Convert NY time to UTC (DST-aware, iterative)                    |
+//+------------------------------------------------------------------+
+bool NYToUTCTime(datetime ny_time,datetime &utc_time)
+  {
+   double offset = -5.0;
+   for(int i=0;i<2;i++)
+     {
+      utc_time = ny_time - (int)MathRound(offset*3600.0);
+      double newOffset = ComputeNyUtcOffset(utc_time);
+      if(MathAbs(newOffset - offset) < 0.1)
+         break;
+      offset = newOffset;
+     }
+   return(true);
+  }
+
+//+------------------------------------------------------------------+
+//| Helper: map calendar importance to string                         |
+//+------------------------------------------------------------------+
+string CalendarImportanceToString(ENUM_CALENDAR_EVENT_IMPORTANCE imp)
+  {
+   switch(imp)
+     {
+      case CALENDAR_IMPORTANCE_HIGH:      return("HIGH");
+      case CALENDAR_IMPORTANCE_MODERATE:  return("MODERATE");
+      case CALENDAR_IMPORTANCE_LOW:       return("LOW");
+      default:                            return("NONE");
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Helper: find calendar event index by id                           |
+//+------------------------------------------------------------------+
+int FindCalendarEventIndexById(const MqlCalendarEvent &events[],long eventId)
+  {
+   int total = ArraySize(events);
+   for(int i=0;i<total;i++)
+     {
+      if(events[i].id==eventId)
+         return(i);
+     }
+   return(-1);
+  }
+
+//+------------------------------------------------------------------+
+//| News filter: evaluate USD events for this session                |
+//+------------------------------------------------------------------+
+void UpdateNewsFilterForSession(int sessionIndex,datetime nyDate)
+  {
+   gSessions[sessionIndex].newsChecked         = true;
+   gSessions[sessionIndex].newsBlocked         = false;
+   gSessions[sessionIndex].newsSkipLogged      = false;
+   gSessions[sessionIndex].newsBlockEventTimeNY = 0;
+   gSessions[sessionIndex].newsBlockEventName  = "";
+
+   if(!EnableNewsFilter)
+      return;
+
+   int preBuffer  = MathMax(0,PreNewsBuffer);
+   int postBuffer = MathMax(0,PostNewsBuffer);
+
+   datetime sessionStartNY = nyDate + gSessionConfigs[sessionIndex].rangeHour*3600;
+   datetime sessionEndNY   = sessionStartNY + 3600;
+
+   datetime windowStartNY = sessionStartNY - preBuffer*60;
+   datetime windowEndNY   = sessionEndNY + postBuffer*60;
+
+   datetime windowStartUTC,windowEndUTC;
+   if(!NYToUTCTime(windowStartNY,windowStartUTC) || !NYToUTCTime(windowEndNY,windowEndUTC))
+     {
+      Log(sessionIndex,"NEWS FILTER ERROR | Unable to compute UTC window. News filter skipped.");
+      return;
+     }
+
+   // Load USD events via native calendar
+   MqlCalendarEvent usdEvents[];
+   int usdCount = CalendarEventByCurrency("USD",usdEvents);
+   if(usdCount<=0)
+     {
+      VerboseLog(sessionIndex,"News filter: no USD events found or calendar unavailable. Error="+IntegerToString(GetLastError()));
+      return;
+     }
+
+   // Get all calendar values within the session window (UTC range)
+   MqlCalendarValue values[];
+   int valueCount = CalendarValueHistory(values,windowStartUTC,windowEndUTC);
+   if(valueCount<=0)
+     {
+      VerboseLog(sessionIndex,"News filter: no calendar values in session window.");
+      return;
+     }
+
+   datetime earliestEventNY = 0;
+   string   earliestEventName = "";
+
+   for(int i=0;i<valueCount;i++)
+     {
+      long eventId = values[i].event_id;
+      int idx = FindCalendarEventIndexById(usdEvents,eventId);
+      if(idx<0)
+         continue;
+      if(usdEvents[idx].importance < ImportanceLevel)
+         continue;
+
+      // Calendar value times are in UTC; convert to NY time for comparisons/logging
+      datetime eventNY;
+      if(!UTCToNYTime(values[i].time,eventNY))
+         continue;
+
+      if(eventNY < windowStartNY || eventNY > windowEndNY)
+         continue;
+
+      string eventName = usdEvents[idx].name;
+      string impLabel  = CalendarImportanceToString(usdEvents[idx].importance);
+
+      Log(sessionIndex,"USD news detected ("+impLabel+") at "+TimeToString(eventNY,TIME_DATE|TIME_MINUTES)+
+          (eventName!="" ? " | "+eventName : ""));
+
+      if(earliestEventNY==0 || eventNY < earliestEventNY)
+        {
+         earliestEventNY = eventNY;
+         earliestEventName = eventName;
+        }
+     }
+
+   if(earliestEventNY!=0)
+     {
+      gSessions[sessionIndex].newsBlocked          = true;
+      gSessions[sessionIndex].newsBlockEventTimeNY = earliestEventNY;
+      gSessions[sessionIndex].newsBlockEventName   = earliestEventName;
+
+      string msg = "News filter blocked this session due to USD news at "+TimeToString(earliestEventNY,TIME_DATE|TIME_MINUTES);
+      if(earliestEventName!="")
+         msg += " | "+earliestEventName;
+      Log(sessionIndex,msg);
+     }
+  }
+
+//+------------------------------------------------------------------+
 //| Initialize / reset session state for new NY day                  |
 //+------------------------------------------------------------------+
 void ResetSessionState(int sessionIndex,datetime nyDate)
@@ -464,6 +615,11 @@ void ResetSessionState(int sessionIndex,datetime nyDate)
    gSessions[sessionIndex].lockedDirection         = DIR_NONE;
    gSessions[sessionIndex].lockedIsReversal        = false;
    gSessions[sessionIndex].setupLockedBarTime      = 0;
+   gSessions[sessionIndex].newsBlocked             = false;
+   gSessions[sessionIndex].newsChecked             = false;
+   gSessions[sessionIndex].newsSkipLogged          = false;
+   gSessions[sessionIndex].newsBlockEventTimeNY    = 0;
+   gSessions[sessionIndex].newsBlockEventName      = "";
 
    // Throttle session-start logging: only once per NY date.
    if(gSessions[sessionIndex].lastLoggedNYDate!=nyDate)
@@ -565,6 +721,10 @@ void UpdateSessionRanges()
               }
            }
         }
+
+      // Evaluate USD high-impact news once per session (after H1 range is available)
+      if(gSessions[s].initialized && EnableNewsFilter && !gSessions[s].newsChecked)
+         UpdateNewsFilterForSession(s,nyDate);
      }
   }
 
@@ -1613,6 +1773,20 @@ void OnTick()
       // No trading if this session already has an open position
       if(IsSessionPositionOpen(s))
          continue;
+
+      // News filter: skip all session processing if blocked
+      if(EnableNewsFilter && gSessions[s].newsBlocked)
+        {
+         if(!gSessions[s].newsSkipLogged)
+           {
+            string msg = "Skipped due to USD news at "+TimeToString(gSessions[s].newsBlockEventTimeNY,TIME_DATE|TIME_MINUTES);
+            if(gSessions[s].newsBlockEventName!="")
+               msg += " | "+gSessions[s].newsBlockEventName;
+            Log(s,msg);
+            gSessions[s].newsSkipLogged = true;
+           }
+         continue;
+        }
 
       // Evaluate new M15 breakout / reversal vs fixed micro-range anchor.
       int  direction;
