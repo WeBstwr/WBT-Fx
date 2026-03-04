@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|                                                9_AM_CR_Model.mq5 |
+//|                                                CRT_Model.mq5 |
 //|                           9 AM CR Model – XAUUSD (HFM | MT5)     |
 //|                         Session-based NY Liquidity Breakout EA   |
 //+------------------------------------------------------------------+
@@ -9,6 +9,9 @@
 #property strict
 
 //--- input parameters
+input bool   EnableTelegram          = true;
+input string TelegramBotToken        = "8642823608:AAFf5gkRamU7xASnPCm4yczaFrkKRXnwpRU";
+input string TelegramChatID          = "8642823608";
 input ulong   InpMagicNumber          = 900915;     // Magic number
 input double  InpRiskPercent          = 2.0;        // Risk per trade (% of balance)
 input bool    InpDisableTradingAfterSL    = true;   // Disable all trades after SL hit (default: true)
@@ -33,6 +36,24 @@ enum TradeDirection
    DIR_NONE = 0,
    DIR_BUY  = 1,
    DIR_SELL = -1
+  };
+
+const int SETUP_MAX_WAIT_M15_CANDLES = 3; // messaging only
+
+//--- session lifecycle (telegram notifications)
+enum SessionLifecycleState
+  {
+   SESSION_IDLE,
+   SESSION_STARTED,
+   H1_LOCKED,
+   MICRO_LOCKED,
+   BREAKOUT_DETECTED,
+   SETUP_LOCKED,
+   TRADE_EXECUTED,
+   SESSION_EXPIRED,
+   SESSION_SKIPPED,
+   SESSION_COMPLETED,
+   SESSION_CANCELLED
   };
 
 //--- session configuration
@@ -78,6 +99,10 @@ struct SessionState
    datetime lastProcessedBarTime;
    datetime lastSLLogNYDate;       // prevents repeated SL logs per NY date
    bool     slDetectedThisSession; // indicates SL found this NY session
+   SessionLifecycleState lifecycleState;
+   int      lastTradeDirection;
+   string   dailySummaryText;
+   datetime dailySummaryNYDate;
 
    // trade / SL tracking
    double   lastTradeStopLossPrice;
@@ -128,6 +153,8 @@ double   gPoint;
 double   gServerUtcOffsetHours = 0.0;   // Server - UTC (logging only)
 double   gNyUtcOffsetHours     = -4.0;  // NY - UTC (logging only, DST-aware)
 int      gServerToNyOffsetHrs  = 7;     // Server - NY (logging only, UTC-based calc)
+bool     gWasTerminalConnected = true;
+datetime gLastDailySummaryNYDate = 0;
 
 
 //+------------------------------------------------------------------+
@@ -343,6 +370,316 @@ void VerboseLog(int sessionIndex,string msg)
    if(!InpVerboseLogging)
       return;
    Print("9AM_CR | "+SessionTag(sessionIndex)+" | [DEBUG] "+FormatNYTime()+" | ",msg);
+  }
+
+//+------------------------------------------------------------------+
+//| Helper: direction label                                          |
+//+------------------------------------------------------------------+
+string DirectionLabel(int direction)
+  {
+   if(direction==DIR_BUY)  return("BUY");
+   if(direction==DIR_SELL) return("SELL");
+   return("NONE");
+  }
+
+//+------------------------------------------------------------------+
+//| Helper: format NY date string                                    |
+//+------------------------------------------------------------------+
+string FormatNYDateString(datetime ny_date)
+  {
+   if(ny_date==0)
+      return("0000.00.00");
+   return(TimeToString(ny_date,TIME_DATE));
+  }
+
+//+------------------------------------------------------------------+
+//| Helper: session header tag                                       |
+//+------------------------------------------------------------------+
+string SessionHeader(int sessionIndex)
+  {
+   string dateStr = FormatNYDateString(gSessions[sessionIndex].nyDate);
+   return("[CRT_Model | "+SessionTag(sessionIndex)+" | "+dateStr+"]");
+  }
+
+//+------------------------------------------------------------------+
+//| Helper: max-wait label (messaging only)                          |
+//+------------------------------------------------------------------+
+string BuildMaxWaitInfo(datetime setupBarTime)
+  {
+   datetime ny_time;
+   if(!ConvertServerTimeToNY(setupBarTime,ny_time))
+      return("Max Wait: Until NY time unavailable");
+   datetime ny_expire = ny_time + (SETUP_MAX_WAIT_M15_CANDLES*15*60);
+   MqlDateTime s;
+   TimeToStruct(ny_expire,s);
+   return("Max Wait: Until "+StringFormat("%02d:%02d NY",s.hour,s.min));
+  }
+
+//+------------------------------------------------------------------+
+//| Helper: strip "Reason: " prefix                                 |
+//+------------------------------------------------------------------+
+string StripReasonPrefix(string text)
+  {
+   if(StringFind(text,"Reason: ")==0)
+      return(StringSubstr(text,8));
+   return(text);
+  }
+
+//+------------------------------------------------------------------+
+//| Helper: build daily summary text                                 |
+//+------------------------------------------------------------------+
+string BuildDailySummaryText(SessionLifecycleState state,string extraInfo)
+  {
+   if(state==SESSION_CANCELLED)
+      return("Cancelled ("+StripReasonPrefix(extraInfo)+")");
+   if(state==SESSION_SKIPPED)
+      return("Skipped ("+StripReasonPrefix(extraInfo)+")");
+   if(state==SESSION_EXPIRED)
+      return("Expired ("+StripReasonPrefix(extraInfo)+")");
+   if(state==SESSION_COMPLETED)
+     {
+      string line1 = extraInfo;
+      string line2 = "";
+      int pos = StringFind(extraInfo,"\n");
+      if(pos>=0)
+        {
+         line1 = StringSubstr(extraInfo,0,pos);
+         line2 = StringSubstr(extraInfo,pos+1);
+        }
+      if(line2!="")
+         return(line1+" ("+line2+")");
+      return(line1);
+     }
+   return("");
+  }
+
+//+------------------------------------------------------------------+
+//| Helper: URL encode (UTF-8)                                       |
+//+------------------------------------------------------------------+
+string UrlEncode(const string text)
+  {
+   uchar bytes[];
+   StringToCharArray(text,bytes,0,WHOLE_ARRAY,CP_UTF8);
+
+   string out="";
+   int len = ArraySize(bytes);
+   for(int i=0;i<len;i++)
+     {
+      int c = bytes[i];
+      if(c==0)
+         break;
+
+      bool isAlphaNum =
+         ((c>='a' && c<='z') ||
+          (c>='A' && c<='Z') ||
+          (c>='0' && c<='9'));
+
+      if(isAlphaNum || c=='-' || c=='_' || c=='.' || c=='~')
+        {
+         out += StringFormat("%c",c);
+        }
+      else if(c==' ')
+        {
+         out += "%20";
+        }
+      else
+        {
+         out += StringFormat("%%%02X",c);
+        }
+     }
+   return(out);
+  }
+
+//+------------------------------------------------------------------+
+//| Telegram: send message (safe, state-based)                       |
+//+------------------------------------------------------------------+
+bool SendTelegramMessage(string message)
+  {
+   if(!EnableTelegram)
+      return(false);
+   if(StringLen(TelegramBotToken)==0 || StringLen(TelegramChatID)==0)
+      return(false);
+   if(MQLInfoInteger(MQL_TESTER)==1)
+      return(false);
+
+   string url  = "https://api.telegram.org/bot"+TelegramBotToken+"/sendMessage";
+   string post = "chat_id="+TelegramChatID+"&text="+UrlEncode(message);
+
+   uchar data[];
+   StringToCharArray(post,data,0,WHOLE_ARRAY,CP_UTF8);
+   int dataSize = ArraySize(data);
+   if(dataSize>0 && data[dataSize-1]==0)
+      ArrayResize(data,dataSize-1);
+
+   uchar  result[];
+   string result_headers;
+   string headers = "Content-Type: application/x-www-form-urlencoded\r\n";
+
+   ResetLastError();
+   int res = WebRequest("POST",url,headers,5000,data,result,result_headers);
+   if(res==-1)
+     {
+      Print("Telegram WebRequest failed. Error="+IntegerToString(GetLastError()));
+      return(false);
+     }
+   if(res!=200)
+     {
+      Print("Telegram WebRequest HTTP code="+IntegerToString(res));
+      return(false);
+     }
+   return(true);
+  }
+
+//+------------------------------------------------------------------+
+//| Build formatted session message                                  |
+//+------------------------------------------------------------------+
+string BuildSessionMessage(int sessionIndex,SessionLifecycleState newState,string extraInfo)
+  {
+   string msg="";
+
+   switch(newState)
+     {
+      case SESSION_STARTED:
+        {
+         string timeLabel = StringFormat("%02d:%02d NY",
+                            gSessionConfigs[sessionIndex].microHour,
+                            gSessionConfigs[sessionIndex].microMinute);
+         msg = "Session "+IntegerToString(sessionIndex+1)+" Started\nSymbol: "+gSymbol+"\nTime: "+timeLabel;
+         if(extraInfo!="")
+            msg += "\n"+extraInfo;
+         break;
+        }
+      case H1_LOCKED:
+        {
+         double range = MathAbs(gSessions[sessionIndex].high8 - gSessions[sessionIndex].low8);
+         msg = "H1 Range Locked\nHigh: "+DoubleToString(gSessions[sessionIndex].high8,_Digits)+
+               "\nLow: "+DoubleToString(gSessions[sessionIndex].low8,_Digits)+
+               "\nRange: "+DoubleToString(range,_Digits);
+         if(extraInfo!="")
+            msg += "\n"+extraInfo;
+         break;
+        }
+      case MICRO_LOCKED:
+        {
+         double range = MathAbs(gSessions[sessionIndex].high9_15 - gSessions[sessionIndex].low9_15);
+         msg = "Micro Range Locked\nHigh: "+DoubleToString(gSessions[sessionIndex].high9_15,_Digits)+
+               "\nLow: "+DoubleToString(gSessions[sessionIndex].low9_15,_Digits)+
+               "\nRange: "+DoubleToString(range,_Digits);
+         if(extraInfo!="")
+            msg += "\n"+extraInfo;
+         break;
+        }
+      case BREAKOUT_DETECTED:
+        {
+         msg = "Breakout Detected";
+         if(extraInfo!="")
+            msg += "\n"+extraInfo;
+         msg += "\nAwaiting Retrace Entry";
+         break;
+        }
+      case SETUP_LOCKED:
+        {
+         msg = "Setup Locked";
+         if(extraInfo!="")
+            msg += "\n"+extraInfo;
+         break;
+        }
+      case TRADE_EXECUTED:
+        {
+         string dirLabel = DirectionLabel(gSessions[sessionIndex].lastTradeDirection);
+         msg = dirLabel+" Executed";
+         if(extraInfo!="")
+            msg += "\n"+extraInfo;
+         break;
+        }
+      case SESSION_COMPLETED:
+        {
+         msg = extraInfo;
+         break;
+        }
+      case SESSION_EXPIRED:
+        {
+         msg = "Setup Expired";
+         if(extraInfo!="")
+            msg += "\n"+extraInfo;
+         break;
+        }
+      case SESSION_SKIPPED:
+        {
+         msg = "Session Skipped";
+         if(extraInfo!="")
+            msg += "\n"+extraInfo;
+         break;
+        }
+      case SESSION_CANCELLED:
+        {
+         msg = "Session Cancelled";
+         if(extraInfo!="")
+            msg += "\n"+extraInfo;
+         break;
+        }
+      default:
+        break;
+     }
+
+   if(msg!="")
+      msg = SessionHeader(sessionIndex)+"\n"+msg;
+   return(msg);
+  }
+
+//+------------------------------------------------------------------+
+//| Update session state + send telegram once per transition         |
+//+------------------------------------------------------------------+
+void UpdateSessionState(int sessionIndex,SessionLifecycleState newState,string extraInfo="")
+  {
+   if(sessionIndex<0 || sessionIndex>=SESSION_COUNT)
+      return;
+   if(gSessions[sessionIndex].lifecycleState==newState)
+      return;
+
+   gSessions[sessionIndex].lifecycleState = newState;
+   if(newState==SESSION_COMPLETED || newState==SESSION_CANCELLED ||
+      newState==SESSION_SKIPPED || newState==SESSION_EXPIRED)
+     {
+      string summary = BuildDailySummaryText(newState,extraInfo);
+      if(summary!="")
+        {
+         gSessions[sessionIndex].dailySummaryText  = summary;
+         gSessions[sessionIndex].dailySummaryNYDate = gSessions[sessionIndex].nyDate;
+        }
+     }
+   string msg = BuildSessionMessage(sessionIndex,newState,extraInfo);
+   if(msg!="")
+      SendTelegramMessage(msg);
+  }
+
+//+------------------------------------------------------------------+
+//| Daily summary (sent once per NY day rollover)                    |
+//+------------------------------------------------------------------+
+void MaybeSendDailySummary(datetime currentNyDate)
+  {
+   if(gLastDailySummaryNYDate==0)
+     {
+      gLastDailySummaryNYDate = currentNyDate;
+      return;
+     }
+   if(currentNyDate==gLastDailySummaryNYDate)
+      return;
+
+   datetime summaryDate = gLastDailySummaryNYDate;
+   string dateStr = FormatNYDateString(summaryDate);
+   string msg = "[CRT_Model | DAILY | "+dateStr+"]\nDaily Summary";
+
+   for(int s=0; s<SESSION_COUNT; s++)
+     {
+      string line = "No Final State";
+      if(gSessions[s].dailySummaryNYDate==summaryDate && gSessions[s].dailySummaryText!="")
+         line = gSessions[s].dailySummaryText;
+      msg += "\nS"+IntegerToString(s+1)+": "+line;
+     }
+
+   SendTelegramMessage(msg);
+   gLastDailySummaryNYDate = currentNyDate;
   }
 
 //+------------------------------------------------------------------+
@@ -565,6 +902,11 @@ void UpdateNewsFilterForSession(int sessionIndex,datetime nyDate)
       if(earliestEventName!="")
          msg += " | "+earliestEventName;
       Log(sessionIndex,msg);
+
+      string reason = "Reason: High Impact USD News at "+TimeToString(earliestEventNY,TIME_DATE|TIME_MINUTES);
+      if(earliestEventName!="")
+         reason += " | "+earliestEventName;
+      UpdateSessionState(sessionIndex,SESSION_SKIPPED,reason);
      }
   }
 
@@ -573,6 +915,22 @@ void UpdateNewsFilterForSession(int sessionIndex,datetime nyDate)
 //+------------------------------------------------------------------+
 void ResetSessionState(int sessionIndex,datetime nyDate)
   {
+   // If rolling to a new NY day, emit "expired" for prior locked setup without a trade.
+   if(gSessions[sessionIndex].nyDate!=0 && gSessions[sessionIndex].nyDate!=nyDate)
+     {
+      bool tradeDone = (gSessions[sessionIndex].tradeExecutedToday &&
+                        gSessions[sessionIndex].tradeNYDate==gSessions[sessionIndex].nyDate);
+      bool isTerminal = (gSessions[sessionIndex].lifecycleState==SESSION_COMPLETED ||
+                         gSessions[sessionIndex].lifecycleState==SESSION_CANCELLED ||
+                         gSessions[sessionIndex].lifecycleState==SESSION_SKIPPED);
+      if(gSessions[sessionIndex].setupLocked && !tradeDone &&
+         !gSessions[sessionIndex].h1InvalidatedToday &&
+         !gSessions[sessionIndex].newsBlocked &&
+         !isTerminal)
+        {
+         UpdateSessionState(sessionIndex,SESSION_EXPIRED,"Reason: No retrace within allowed candles");
+        }
+     }
 
    gSessions[sessionIndex].initialized   = false;
    gSessions[sessionIndex].hasMicroRange = false;
@@ -591,6 +949,10 @@ void ResetSessionState(int sessionIndex,datetime nyDate)
    gSessions[sessionIndex].lastTradeStopLossPrice  = 0.0;
    gSessions[sessionIndex].lastSLLogNYDate         = 0;
    gSessions[sessionIndex].slDetectedThisSession   = false;
+   gSessions[sessionIndex].lifecycleState          = SESSION_IDLE;
+   gSessions[sessionIndex].lastTradeDirection      = DIR_NONE;
+   gSessions[sessionIndex].dailySummaryText        = "";
+   gSessions[sessionIndex].dailySummaryNYDate      = nyDate;
    gSessions[sessionIndex].tradeExecutedToday      = false;
    gSessions[sessionIndex].tradeNYDate             = nyDate;
    gSessions[sessionIndex].h1Bias                  = DIR_NONE;
@@ -626,6 +988,7 @@ void ResetSessionState(int sessionIndex,datetime nyDate)
      {
       VerboseLog(sessionIndex,"New NY session started. NY date = "+(string)nyDate);
       gSessions[sessionIndex].lastLoggedNYDate = nyDate;
+      UpdateSessionState(sessionIndex,SESSION_STARTED,"");
      }
   }
 
@@ -643,6 +1006,8 @@ void UpdateSessionRanges()
       Log("NY TIME ERROR | Unable to compute NY time for session range update. Skipping tick.");
       return;
      }
+
+   MaybeSendDailySummary(nyDate);
 
    for(int s=0; s<SESSION_COUNT; s++)
      {
@@ -680,6 +1045,7 @@ void UpdateSessionRanges()
                    " H="+DoubleToString(gSessions[s].high8,_Digits)+
                    " L="+DoubleToString(gSessions[s].low8,_Digits)+
                    " C="+DoubleToString(gSessions[s].close8,_Digits));
+               UpdateSessionState(s,H1_LOCKED,"");
               }
            }
         }
@@ -718,6 +1084,7 @@ void UpdateSessionRanges()
                string microLabel = StringFormat("%02d:%02d-%02d:%02d",gSessionConfigs[s].microHour,gSessionConfigs[s].microMinute,microEndHour,microEndMin);
                VerboseLog(s,"Recorded "+microLabel+" NY M15 micro-range. High="+DoubleToString(gSessions[s].high9_15,_Digits)+
                    " Low="+DoubleToString(gSessions[s].low9_15,_Digits));
+               UpdateSessionState(s,MICRO_LOCKED,"");
               }
            }
         }
@@ -894,12 +1261,18 @@ void DetectSetupOnClosedBar(int sessionIndex,int &direction,bool &isReversal)
          isReversal = false;
          return;
         }
+      UpdateSessionState(sessionIndex,BREAKOUT_DETECTED,"Direction: BUY");
       gSessions[sessionIndex].obIsReversal       = false;
       gSessions[sessionIndex].setupDefinedToday  = true;
       gSessions[sessionIndex].setupLocked        = true;
       gSessions[sessionIndex].lockedDirection    = direction;
       gSessions[sessionIndex].lockedIsReversal   = isReversal;
       gSessions[sessionIndex].setupLockedBarTime = t;
+      string setupInfo = "Direction: BUY\nEntry Zone: "+
+                         DoubleToString(gSessions[sessionIndex].obLow,_Digits)+"-"+
+                         DoubleToString(gSessions[sessionIndex].obHigh,_Digits)+
+                         "\n"+BuildMaxWaitInfo(t);
+      UpdateSessionState(sessionIndex,SETUP_LOCKED,setupInfo);
       VerboseLog(sessionIndex,"Setup LOCKED (breakout). Dir=BUY OB=["+
           DoubleToString(gSessions[sessionIndex].obLow,_Digits)+","+DoubleToString(gSessions[sessionIndex].obHigh,_Digits)+"]"+
           " BarTime="+TimeToString(t,TIME_DATE|TIME_MINUTES));
@@ -920,12 +1293,18 @@ void DetectSetupOnClosedBar(int sessionIndex,int &direction,bool &isReversal)
          isReversal = false;
          return;
         }
+      UpdateSessionState(sessionIndex,BREAKOUT_DETECTED,"Direction: SELL");
       gSessions[sessionIndex].obIsReversal       = false;
       gSessions[sessionIndex].setupDefinedToday  = true;
       gSessions[sessionIndex].setupLocked        = true;
       gSessions[sessionIndex].lockedDirection    = direction;
       gSessions[sessionIndex].lockedIsReversal   = isReversal;
       gSessions[sessionIndex].setupLockedBarTime = t;
+      string setupInfo = "Direction: SELL\nEntry Zone: "+
+                         DoubleToString(gSessions[sessionIndex].obLow,_Digits)+"-"+
+                         DoubleToString(gSessions[sessionIndex].obHigh,_Digits)+
+                         "\n"+BuildMaxWaitInfo(t);
+      UpdateSessionState(sessionIndex,SETUP_LOCKED,setupInfo);
       VerboseLog(sessionIndex,"Setup LOCKED (breakout). Dir=SELL OB=["+
           DoubleToString(gSessions[sessionIndex].obLow,_Digits)+","+DoubleToString(gSessions[sessionIndex].obHigh,_Digits)+"]"+
           " BarTime="+TimeToString(t,TIME_DATE|TIME_MINUTES));
@@ -950,12 +1329,18 @@ void DetectSetupOnClosedBar(int sessionIndex,int &direction,bool &isReversal)
             isReversal = false;
             return;
            }
+         UpdateSessionState(sessionIndex,BREAKOUT_DETECTED,"Direction: SELL\nType: Reversal");
          gSessions[sessionIndex].obIsReversal       = true;
          gSessions[sessionIndex].setupDefinedToday  = true;
          gSessions[sessionIndex].setupLocked        = true;
          gSessions[sessionIndex].lockedDirection    = direction;
          gSessions[sessionIndex].lockedIsReversal   = isReversal;
          gSessions[sessionIndex].setupLockedBarTime = t;
+         string setupInfo = "Direction: SELL\nEntry Zone: "+
+                            DoubleToString(gSessions[sessionIndex].obLow,_Digits)+"-"+
+                            DoubleToString(gSessions[sessionIndex].obHigh,_Digits)+
+                            "\n"+BuildMaxWaitInfo(t);
+         UpdateSessionState(sessionIndex,SETUP_LOCKED,setupInfo);
          VerboseLog(sessionIndex,"Setup LOCKED (reversal). Dir=SELL OB=["+
              DoubleToString(gSessions[sessionIndex].obLow,_Digits)+","+DoubleToString(gSessions[sessionIndex].obHigh,_Digits)+"]"+
              " BarTime="+TimeToString(t,TIME_DATE|TIME_MINUTES));
@@ -976,12 +1361,18 @@ void DetectSetupOnClosedBar(int sessionIndex,int &direction,bool &isReversal)
             isReversal = false;
             return;
            }
+         UpdateSessionState(sessionIndex,BREAKOUT_DETECTED,"Direction: BUY\nType: Reversal");
          gSessions[sessionIndex].obIsReversal       = true;
          gSessions[sessionIndex].setupDefinedToday  = true;
          gSessions[sessionIndex].setupLocked        = true;
          gSessions[sessionIndex].lockedDirection    = direction;
          gSessions[sessionIndex].lockedIsReversal   = isReversal;
          gSessions[sessionIndex].setupLockedBarTime = t;
+         string setupInfo = "Direction: BUY\nEntry Zone: "+
+                            DoubleToString(gSessions[sessionIndex].obLow,_Digits)+"-"+
+                            DoubleToString(gSessions[sessionIndex].obHigh,_Digits)+
+                            "\n"+BuildMaxWaitInfo(t);
+         UpdateSessionState(sessionIndex,SETUP_LOCKED,setupInfo);
          VerboseLog(sessionIndex,"Setup LOCKED (reversal). Dir=BUY OB=["+
              DoubleToString(gSessions[sessionIndex].obLow,_Digits)+","+DoubleToString(gSessions[sessionIndex].obHigh,_Digits)+"]"+
              " BarTime="+TimeToString(t,TIME_DATE|TIME_MINUTES));
@@ -1320,6 +1711,11 @@ void UpdateSLStateFromHistory(int sessionIndex)
    if(gSessions[sessionIndex].tradePositionId==0)
       return;
 
+   bool   closeFound = false;
+   bool   closeIsSL  = false;
+   bool   closeIsTP  = false;
+   double closeProfit = 0.0;
+
    int deals = HistoryDealsTotal();
    for(int i=deals-1;i>=0;i--)
      {
@@ -1336,13 +1732,38 @@ void UpdateSLStateFromHistory(int sessionIndex)
       int  entry  = (int)HistoryDealGetInteger(dealTicket,DEAL_ENTRY);
       long posId  = HistoryDealGetInteger(dealTicket,DEAL_POSITION_ID);
 
-      // In MT5 we treat DEAL_REASON_SL as sufficient to flag a stop-loss exit.
-      if(entry==DEAL_ENTRY_OUT && reason==DEAL_REASON_SL && (ulong)posId==gSessions[sessionIndex].tradePositionId)
+      if(entry==DEAL_ENTRY_OUT && (ulong)posId==gSessions[sessionIndex].tradePositionId)
         {
-         gSessions[sessionIndex].lastTradeWasSL = true;
-         // After first SL found for this session we can break
-         break;
+         if(reason==DEAL_REASON_SL || reason==DEAL_REASON_TP)
+           {
+            closeFound = true;
+            closeIsSL  = (reason==DEAL_REASON_SL);
+            closeIsTP  = (reason==DEAL_REASON_TP);
+            double profit     = HistoryDealGetDouble(dealTicket,DEAL_PROFIT);
+            double swap       = HistoryDealGetDouble(dealTicket,DEAL_SWAP);
+            double commission = HistoryDealGetDouble(dealTicket,DEAL_COMMISSION);
+            closeProfit = profit + swap + commission;
+            if(closeIsSL)
+               gSessions[sessionIndex].lastTradeWasSL = true;
+            break;
+           }
         }
+     }
+
+   if(closeFound)
+     {
+      double pct = 0.0;
+      double bal = AccountInfoDouble(ACCOUNT_BALANCE);
+      if(bal>0.0)
+         pct = (closeProfit / bal) * 100.0;
+      string pctStr = DoubleToString(MathAbs(pct),2)+"%";
+      string closeMsg = "";
+      if(closeIsTP)
+         closeMsg = "TP Hit\nGain: +"+pctStr;
+      else if(closeIsSL)
+         closeMsg = "SL Hit\nLoss: -"+pctStr;
+      if(closeMsg!="")
+         UpdateSessionState(sessionIndex,SESSION_COMPLETED,closeMsg);
      }
 
    if(gSessions[sessionIndex].lastTradeWasSL)
@@ -1525,6 +1946,13 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
    gSessions[sessionIndex].tradeNYDate        = gSessions[sessionIndex].nyDate;
    gSessions[sessionIndex].tradeOrderTicket   = (ulong)res.order;
    gSessions[sessionIndex].tradePositionId    = 0;
+   gSessions[sessionIndex].lastTradeDirection = direction;
+
+   string execInfo = "Entry: "+DoubleToString(req.price,_Digits)+
+                     "\nSL: "+DoubleToString(req.sl,_Digits)+
+                     "\nTP: "+DoubleToString(req.tp,_Digits)+
+                     "\nLot: "+DoubleToString(lots,2);
+   UpdateSessionState(sessionIndex,TRADE_EXECUTED,execInfo);
 
    if(res.deal>0)
      {
@@ -1615,6 +2043,8 @@ void CheckH1InvalidationRule(int sessionIndex)
    gSessions[sessionIndex].obSourceBarTime    = 0;
 
    gSessions[sessionIndex].allTradingDisabled = true;
+
+   UpdateSessionState(sessionIndex,SESSION_CANCELLED,"Reason: H1 range touched after setup lock");
 
    VerboseLog(sessionIndex,"H1 invalidation triggered. High8="+DoubleToString(high8,_Digits)+
        " Low8="+DoubleToString(low8,_Digits)+
@@ -1709,12 +2139,16 @@ int OnInit()
    gPoint  = SymbolInfoDouble(gSymbol,SYMBOL_POINT);
 
    RefreshOffsets();
+   gWasTerminalConnected = (TerminalInfoInteger(TERMINAL_CONNECTED)==1);
+   gLastDailySummaryNYDate = 0;
 
    for(int s=0; s<SESSION_COUNT; s++)
      {
       ZeroMemory(gSessions[s]);
       gSessions[s].sessionActive    = true;
       gSessions[s].reversalsAllowed = true;
+      gSessions[s].lifecycleState   = SESSION_IDLE;
+      gSessions[s].lastTradeDirection = DIR_NONE;
      }
 
    VerboseLog("EA initialized for symbol "+gSymbol);
@@ -1737,6 +2171,18 @@ void OnTick()
    // Only operate on XAUUSD (or chart symbol)
    if(gSymbol!=_Symbol)
       gSymbol = _Symbol;
+
+   bool isConnected = (TerminalInfoInteger(TERMINAL_CONNECTED)==1);
+   if(EnableTelegram && !gWasTerminalConnected && isConnected)
+     {
+      datetime ny_now;
+      string dateStr = "0000.00.00";
+      if(ConvertServerTimeToNY(TimeTradeServer(),ny_now))
+         dateStr = TimeToString(ny_now,TIME_DATE);
+      string msg = "[CRT_Model | VPS | "+dateStr+"]\nTerminal reconnected";
+      SendTelegramMessage(msg);
+     }
+   gWasTerminalConnected = isConnected;
 
    // Update ranges based on server/NY time
    UpdateSessionRanges();
