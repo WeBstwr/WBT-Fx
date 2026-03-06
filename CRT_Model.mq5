@@ -12,6 +12,7 @@
 input bool   EnableTelegram          = true;
 input string TelegramBotToken        = "8642823608:AAFf5gkRamU7xASnPCm4yczaFrkKRXnwpRU";
 input string TelegramChatID          = "8642823608";
+input string TelegramSignalChannelID = "-100XXXXXXXXXX";
 input ulong   InpMagicNumber          = 900915;     // Magic number
 input double  InpRiskPercent          = 2.0;        // Risk per trade (% of balance)
 input bool    InpDisableTradingAfterSL    = true;   // Disable all trades after SL hit (default: true)
@@ -493,17 +494,17 @@ string UrlEncode(const string text)
 //+------------------------------------------------------------------+
 //| Telegram: send message (safe, state-based)                       |
 //+------------------------------------------------------------------+
-bool SendTelegramMessage(string message)
+bool SendTelegramRequest(string chat_id,string message)
   {
    if(!EnableTelegram)
       return(false);
-   if(StringLen(TelegramBotToken)==0 || StringLen(TelegramChatID)==0)
+   if(StringLen(TelegramBotToken)==0 || StringLen(chat_id)==0)
       return(false);
    if(MQLInfoInteger(MQL_TESTER)==1)
       return(false);
 
    string url  = "https://api.telegram.org/bot"+TelegramBotToken+"/sendMessage";
-   string post = "chat_id="+TelegramChatID+"&text="+UrlEncode(message);
+   string post = "chat_id="+chat_id+"&text="+UrlEncode(message);
 
    uchar data[];
    StringToCharArray(post,data,0,WHOLE_ARRAY,CP_UTF8);
@@ -528,6 +529,28 @@ bool SendTelegramMessage(string message)
       return(false);
      }
    return(true);
+  }
+
+void SendTelegram(string chat_id,string message)
+  {
+   SendTelegramRequest(chat_id,message);
+  }
+
+bool SendTelegramMessage(string message)
+  {
+   return(SendTelegramRequest(TelegramChatID,message));
+  }
+
+void SendDebugLog(string message)
+  {
+   SendTelegram(TelegramChatID,message);
+  }
+
+void SendSignal(string message)
+  {
+   SendTelegram(TelegramChatID,message);
+   if(StringLen(TelegramSignalChannelID)>0 && TelegramSignalChannelID!=TelegramChatID)
+      SendTelegram(TelegramSignalChannelID,message);
   }
 
 //+------------------------------------------------------------------+
@@ -650,7 +673,18 @@ void UpdateSessionState(int sessionIndex,SessionLifecycleState newState,string e
      }
    string msg = BuildSessionMessage(sessionIndex,newState,extraInfo);
    if(msg!="")
-      SendTelegramMessage(msg);
+     {
+      bool isSignal = (newState==SETUP_LOCKED ||
+                       newState==TRADE_EXECUTED ||
+                       newState==SESSION_COMPLETED ||
+                       newState==SESSION_EXPIRED ||
+                       newState==SESSION_CANCELLED);
+
+      if(isSignal)
+         SendSignal(msg);
+      else
+         SendDebugLog(msg);
+     }
   }
 
 //+------------------------------------------------------------------+
@@ -678,7 +712,7 @@ void MaybeSendDailySummary(datetime currentNyDate)
       msg += "\nS"+IntegerToString(s+1)+": "+line;
      }
 
-   SendTelegramMessage(msg);
+   SendDebugLog(msg);
    gLastDailySummaryNYDate = currentNyDate;
   }
 
@@ -2180,7 +2214,7 @@ void OnTick()
       if(ConvertServerTimeToNY(TimeTradeServer(),ny_now))
          dateStr = TimeToString(ny_now,TIME_DATE);
       string msg = "[CRT_Model | VPS | "+dateStr+"]\nTerminal reconnected";
-      SendTelegramMessage(msg);
+      SendDebugLog(msg);
      }
    gWasTerminalConnected = isConnected;
 
