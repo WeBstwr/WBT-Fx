@@ -27,9 +27,9 @@ input int     InpRSIOverbought       = 60;          // RSI SELL confirmation lev
 input int     InpRSIOversold         = 40;          // RSI BUY confirmation level (<=)
 //--- news filter inputs
 input bool    EnableNewsFilter       = true;        // Enable high-impact USD news filter
-input int     PreNewsBuffer          = 15;          // Minutes before session window
-input int     PostNewsBuffer         = 15;          // Minutes after session window
-input ENUM_CALENDAR_EVENT_IMPORTANCE ImportanceLevel = CALENDAR_IMPORTANCE_HIGH; // Min importance
+input string  NewsCurrencyFilter     = "USD";       // Currency code to filter
+input int     NewsImpactLevel        = 3;           // 1=Low,2=Medium,3=High
+input int     NewsBufferMinutes      = 15;          // Symmetric buffer around session window
 
 //--- constants
 enum TradeDirection
@@ -156,6 +156,18 @@ double   gNyUtcOffsetHours     = -4.0;  // NY - UTC (logging only, DST-aware)
 int      gServerToNyOffsetHrs  = 7;     // Server - NY (logging only, UTC-based calc)
 bool     gWasTerminalConnected = true;
 datetime gLastDailySummaryNYDate = 0;
+const string FOREX_FACTORY_NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.xml";
+const string FOREX_FACTORY_ALLOWED_HOST = "https://nfs.faireconomy.media";
+
+struct FFNewsEvent
+  {
+   datetime timeUTC;
+   datetime timeNY;
+   string   currency;
+   int      impactLevel;
+   string   impactLabel;
+   string   eventName;
+  };
 
 
 //+------------------------------------------------------------------+
@@ -818,111 +830,384 @@ bool NYToUTCTime(datetime ny_time,datetime &utc_time)
   }
 
 //+------------------------------------------------------------------+
-//| Helper: map calendar importance to string                         |
+//| News XML helpers                                                  |
 //+------------------------------------------------------------------+
-string CalendarImportanceToString(ENUM_CALENDAR_EVENT_IMPORTANCE imp)
+string TrimText(string value)
   {
-   switch(imp)
+   StringTrimLeft(value);
+   StringTrimRight(value);
+   return(value);
+  }
+
+string NormalizeCurrencyCode(string value)
+  {
+   value = TrimText(value);
+   StringToUpper(value);
+   return(value);
+  }
+
+string DecodeXmlText(string value)
+  {
+   value = TrimText(value);
+
+   if(StringFind(value,"<![CDATA[")==0)
      {
-      case CALENDAR_IMPORTANCE_HIGH:      return("HIGH");
-      case CALENDAR_IMPORTANCE_MODERATE:  return("MODERATE");
-      case CALENDAR_IMPORTANCE_LOW:       return("LOW");
-      default:                            return("NONE");
+      int cdataEnd = StringFind(value,"]]>");
+      if(cdataEnd>=9)
+         value = StringSubstr(value,9,cdataEnd-9);
+     }
+
+   StringReplace(value,"&amp;","&");
+   StringReplace(value,"&lt;","<");
+   StringReplace(value,"&gt;",">");
+   StringReplace(value,"&quot;","\"");
+   StringReplace(value,"&apos;","'");
+   return(TrimText(value));
+  }
+
+bool ExtractXmlTagValue(const string xmlBlock,const string tag,string &value)
+  {
+   value = "";
+
+   string openTag = "<"+tag+">";
+   string closeTag = "</"+tag+">";
+   int openPos = StringFind(xmlBlock,openTag);
+   if(openPos<0)
+     {
+      string selfCloseA = "<"+tag+"/>";
+      string selfCloseB = "<"+tag+" />";
+      if(StringFind(xmlBlock,selfCloseA)>=0 || StringFind(xmlBlock,selfCloseB)>=0)
+         return(true);
+      return(false);
+     }
+
+   int valueStart = openPos + StringLen(openTag);
+   int closePos = StringFind(xmlBlock,closeTag,valueStart);
+   if(closePos<valueStart)
+      return(false);
+
+   value = StringSubstr(xmlBlock,valueStart,closePos-valueStart);
+   value = DecodeXmlText(value);
+   return(true);
+  }
+
+int NewsImpactTextToLevel(string impactText)
+  {
+   string v = TrimText(impactText);
+   StringToLower(v);
+   if(StringFind(v,"high")>=0)
+      return(3);
+   if(StringFind(v,"medium")>=0 || StringFind(v,"moderate")>=0)
+      return(2);
+   if(StringFind(v,"low")>=0)
+      return(1);
+   return(0);
+  }
+
+string NewsImpactLevelToText(int impactLevel)
+  {
+   if(impactLevel>=3) return("High");
+   if(impactLevel==2) return("Medium");
+   if(impactLevel==1) return("Low");
+   return("None");
+  }
+
+bool ParseNewsDateMMDDYYYY(const string dateText,int &year,int &month,int &day)
+  {
+   year = 0;
+   month = 0;
+   day = 0;
+
+   string parts[];
+   int n = StringSplit(TrimText(dateText),StringGetCharacter("-",0),parts);
+   if(n!=3)
+      return(false);
+
+   month = (int)StringToInteger(TrimText(parts[0]));
+   day   = (int)StringToInteger(TrimText(parts[1]));
+   year  = (int)StringToInteger(TrimText(parts[2]));
+
+   if(year<1970 || month<1 || month>12 || day<1 || day>31)
+      return(false);
+   return(true);
+  }
+
+bool ParseNewsTime12h(const string timeText,int &hour24,int &minute)
+  {
+   hour24 = -1;
+   minute = -1;
+
+   string v = TrimText(timeText);
+   StringToLower(v);
+   if(v=="")
+      return(false);
+   if(StringFind(v,"all day")>=0 || StringFind(v,"tentative")>=0)
+      return(false);
+
+   StringReplace(v," ","");
+
+   bool isAM = (StringFind(v,"am")>=0);
+   bool isPM = (StringFind(v,"pm")>=0);
+   if(!isAM && !isPM)
+      return(false);
+
+   StringReplace(v,"am","");
+   StringReplace(v,"pm","");
+
+   int hour12 = 0;
+   int colon = StringFind(v,":");
+   if(colon<0)
+     {
+      hour12 = (int)StringToInteger(v);
+      minute = 0;
+     }
+   else
+     {
+      hour12 = (int)StringToInteger(StringSubstr(v,0,colon));
+      minute = (int)StringToInteger(StringSubstr(v,colon+1));
+     }
+
+   if(hour12<1 || hour12>12 || minute<0 || minute>59)
+      return(false);
+
+   hour24 = hour12 % 12;
+   if(isPM)
+      hour24 += 12;
+   return(true);
+  }
+
+bool IsLeapYear(int year)
+  {
+   if((year%4)==0 && (year%100)!=0)
+      return(true);
+   if((year%400)==0)
+      return(true);
+   return(false);
+  }
+
+int DaysInMonth(int year,int month)
+  {
+   switch(month)
+     {
+      case 1:  return(31);
+      case 2:  return(IsLeapYear(year) ? 29 : 28);
+      case 3:  return(31);
+      case 4:  return(30);
+      case 5:  return(31);
+      case 6:  return(30);
+      case 7:  return(31);
+      case 8:  return(31);
+      case 9:  return(30);
+      case 10: return(31);
+      case 11: return(30);
+      case 12: return(31);
+      default: return(30);
      }
   }
 
-//+------------------------------------------------------------------+
-//| Helper: find calendar event index by id                           |
-//+------------------------------------------------------------------+
-int FindCalendarEventIndexById(const MqlCalendarEvent &events[],long eventId)
+datetime BuildUtcDateTime(int year,int month,int day,int hour,int minute)
   {
-   int total = ArraySize(events);
-   for(int i=0;i<total;i++)
+   long days = 0;
+   for(int y=1970; y<year; y++)
+      days += (IsLeapYear(y) ? 366 : 365);
+   for(int m=1; m<month; m++)
+      days += DaysInMonth(year,m);
+   days += (day-1);
+
+   long seconds = days*86400 + (long)hour*3600 + (long)minute*60;
+   return((datetime)seconds);
+  }
+
+bool LoadForexFactoryXmlFromCommonFile(string &xmlContent)
+  {
+   xmlContent = "";
+
+   int handle = FileOpen("ff_calendar_thisweek.xml",FILE_READ|FILE_BIN|FILE_COMMON);
+   if(handle==INVALID_HANDLE)
+      return(false);
+
+   int sz = (int)FileSize(handle);
+   if(sz<=0)
      {
-      if(events[i].id==eventId)
-         return(i);
+      FileClose(handle);
+      return(false);
      }
-   return(-1);
+
+   uchar data[];
+   ArrayResize(data,sz);
+   uint read = FileReadArray(handle,data,0,sz);
+   FileClose(handle);
+   if(read<=0)
+      return(false);
+
+   xmlContent = CharArrayToString(data,0,(int)read,CP_ACP);
+   return(StringLen(xmlContent)>0);
+  }
+
+bool DownloadForexFactoryXml(string &xmlContent)
+  {
+   xmlContent = "";
+
+   uchar requestBody[];
+   uchar responseBody[];
+   string responseHeaders;
+
+   ResetLastError();
+   int code = WebRequest("GET",FOREX_FACTORY_NEWS_URL,"",10000,requestBody,responseBody,responseHeaders);
+   if(code==-1)
+     {
+      int err = GetLastError();
+      if(MQLInfoInteger(MQL_TESTER)==1 && LoadForexFactoryXmlFromCommonFile(xmlContent))
+        {
+         VerboseLog("News filter: loaded ForexFactory XML from Common\\Files\\ff_calendar_thisweek.xml (tester fallback).");
+         return(true);
+        }
+      Log("NEWS FILTER ERROR | WebRequest failed. Error="+IntegerToString(err)+
+          " | Allow URL: "+FOREX_FACTORY_ALLOWED_HOST+
+          " | Tester fallback file: Common\\Files\\ff_calendar_thisweek.xml");
+      return(false);
+     }
+
+   if(code!=200)
+     {
+      Log("NEWS FILTER ERROR | HTTP code="+IntegerToString(code)+" from ForexFactory feed.");
+      return(false);
+     }
+
+   if(ArraySize(responseBody)<=0)
+     {
+      Log("NEWS FILTER ERROR | Empty ForexFactory XML response.");
+      return(false);
+     }
+
+   xmlContent = CharArrayToString(responseBody,0,ArraySize(responseBody),CP_ACP);
+   if(StringLen(xmlContent)==0)
+     {
+      Log("NEWS FILTER ERROR | Unable to decode ForexFactory XML response.");
+      return(false);
+     }
+
+   return(true);
+  }
+
+bool LoadForexFactoryEvents(FFNewsEvent &events[])
+  {
+   ArrayResize(events,0);
+
+   string xmlContent;
+   if(!DownloadForexFactoryXml(xmlContent))
+      return(false);
+
+   int cursor = 0;
+   int parsed = 0;
+   while(true)
+     {
+      int eventStart = StringFind(xmlContent,"<event>",cursor);
+      if(eventStart<0)
+         break;
+      int eventEnd = StringFind(xmlContent,"</event>",eventStart);
+      if(eventEnd<0)
+         break;
+
+      string eventNode = StringSubstr(xmlContent,eventStart,eventEnd-eventStart+8);
+      cursor = eventEnd + 8;
+
+      string title,country,dateValue,timeValue,impactValue;
+      if(!ExtractXmlTagValue(eventNode,"country",country))
+         continue;
+      if(!ExtractXmlTagValue(eventNode,"date",dateValue))
+         continue;
+      if(!ExtractXmlTagValue(eventNode,"time",timeValue))
+         continue;
+      if(!ExtractXmlTagValue(eventNode,"impact",impactValue))
+         continue;
+      ExtractXmlTagValue(eventNode,"title",title);
+
+      int year,month,day,hour24,minute;
+      if(!ParseNewsDateMMDDYYYY(dateValue,year,month,day))
+         continue;
+      if(!ParseNewsTime12h(timeValue,hour24,minute))
+         continue;
+      if(day>DaysInMonth(year,month))
+         continue;
+
+      datetime eventUTC = BuildUtcDateTime(year,month,day,hour24,minute);
+      datetime eventNY = 0;
+      if(!UTCToNYTime(eventUTC,eventNY))
+         continue;
+
+      int newSize = ArraySize(events)+1;
+      ArrayResize(events,newSize);
+
+      events[newSize-1].timeUTC      = eventUTC;
+      events[newSize-1].timeNY       = eventNY;
+      events[newSize-1].currency     = NormalizeCurrencyCode(country);
+      events[newSize-1].impactLevel  = NewsImpactTextToLevel(impactValue);
+      events[newSize-1].impactLabel  = NewsImpactLevelToText(events[newSize-1].impactLevel);
+      events[newSize-1].eventName    = title;
+      parsed++;
+     }
+
+   VerboseLog("News filter: parsed "+IntegerToString(parsed)+" ForexFactory events.");
+   return(parsed>0);
   }
 
 //+------------------------------------------------------------------+
-//| News filter: evaluate USD events for this session                |
+//| News filter: evaluate calendar events for this session           |
 //+------------------------------------------------------------------+
 void UpdateNewsFilterForSession(int sessionIndex,datetime nyDate)
   {
-   gSessions[sessionIndex].newsChecked         = true;
-   gSessions[sessionIndex].newsBlocked         = false;
-   gSessions[sessionIndex].newsSkipLogged      = false;
+   gSessions[sessionIndex].newsChecked          = true;
+   gSessions[sessionIndex].newsBlocked          = false;
+   gSessions[sessionIndex].newsSkipLogged       = false;
    gSessions[sessionIndex].newsBlockEventTimeNY = 0;
-   gSessions[sessionIndex].newsBlockEventName  = "";
+   gSessions[sessionIndex].newsBlockEventName   = "";
 
    if(!EnableNewsFilter)
       return;
 
-   int preBuffer  = MathMax(0,PreNewsBuffer);
-   int postBuffer = MathMax(0,PostNewsBuffer);
+   int bufferMinutes = MathMax(0,NewsBufferMinutes);
+   int minImpact = MathMax(1,MathMin(3,NewsImpactLevel));
+   string currencyFilter = NormalizeCurrencyCode(NewsCurrencyFilter);
+   if(currencyFilter=="")
+      currencyFilter = "USD";
 
    datetime sessionStartNY = nyDate + gSessionConfigs[sessionIndex].rangeHour*3600;
    datetime sessionEndNY   = sessionStartNY + 3600;
+   datetime windowStartNY  = sessionStartNY - bufferMinutes*60;
+   datetime windowEndNY    = sessionEndNY + bufferMinutes*60;
 
-   datetime windowStartNY = sessionStartNY - preBuffer*60;
-   datetime windowEndNY   = sessionEndNY + postBuffer*60;
-
-   datetime windowStartUTC,windowEndUTC;
-   if(!NYToUTCTime(windowStartNY,windowStartUTC) || !NYToUTCTime(windowEndNY,windowEndUTC))
+   FFNewsEvent events[];
+   if(!LoadForexFactoryEvents(events))
      {
-      Log(sessionIndex,"NEWS FILTER ERROR | Unable to compute UTC window. News filter skipped.");
-      return;
-     }
-
-   // Load USD events via native calendar
-   MqlCalendarEvent usdEvents[];
-   int usdCount = CalendarEventByCurrency("USD",usdEvents);
-   if(usdCount<=0)
-     {
-      VerboseLog(sessionIndex,"News filter: no USD events found or calendar unavailable. Error="+IntegerToString(GetLastError()));
-      return;
-     }
-
-   // Get all calendar values within the session window (UTC range)
-   MqlCalendarValue values[];
-   int valueCount = CalendarValueHistory(values,windowStartUTC,windowEndUTC);
-   if(valueCount<=0)
-     {
-      VerboseLog(sessionIndex,"News filter: no calendar values in session window.");
+      VerboseLog(sessionIndex,"News filter: ForexFactory XML unavailable. Session not blocked.");
       return;
      }
 
    datetime earliestEventNY = 0;
-   string   earliestEventName = "";
+   string earliestEventName = "";
+   string earliestImpact = "";
 
-   for(int i=0;i<valueCount;i++)
+   int total = ArraySize(events);
+   for(int i=0; i<total; i++)
      {
-      long eventId = values[i].event_id;
-      int idx = FindCalendarEventIndexById(usdEvents,eventId);
-      if(idx<0)
+      if(events[i].currency!=currencyFilter)
          continue;
-      if(usdEvents[idx].importance < ImportanceLevel)
+      if(events[i].impactLevel<minImpact)
          continue;
-
-      // Calendar value times are in UTC; convert to NY time for comparisons/logging
-      datetime eventNY;
-      if(!UTCToNYTime(values[i].time,eventNY))
+      if(events[i].timeNY<windowStartNY || events[i].timeNY>windowEndNY)
          continue;
 
-      if(eventNY < windowStartNY || eventNY > windowEndNY)
-         continue;
+      Log(sessionIndex,"News detected | News time="+TimeToString(events[i].timeNY,TIME_DATE|TIME_MINUTES)+
+          " NY | Currency="+events[i].currency+
+          " | Impact="+events[i].impactLabel+
+          (events[i].eventName!="" ? " | Event="+events[i].eventName : ""));
 
-      string eventName = usdEvents[idx].name;
-      string impLabel  = CalendarImportanceToString(usdEvents[idx].importance);
-
-      Log(sessionIndex,"USD news detected ("+impLabel+") at "+TimeToString(eventNY,TIME_DATE|TIME_MINUTES)+
-          (eventName!="" ? " | "+eventName : ""));
-
-      if(earliestEventNY==0 || eventNY < earliestEventNY)
+      if(earliestEventNY==0 || events[i].timeNY<earliestEventNY)
         {
-         earliestEventNY = eventNY;
-         earliestEventName = eventName;
+         earliestEventNY = events[i].timeNY;
+         earliestEventName = events[i].eventName;
+         earliestImpact = events[i].impactLabel;
         }
      }
 
@@ -932,12 +1217,22 @@ void UpdateNewsFilterForSession(int sessionIndex,datetime nyDate)
       gSessions[sessionIndex].newsBlockEventTimeNY = earliestEventNY;
       gSessions[sessionIndex].newsBlockEventName   = earliestEventName;
 
-      string msg = "News filter blocked this session due to USD news at "+TimeToString(earliestEventNY,TIME_DATE|TIME_MINUTES);
-      if(earliestEventName!="")
-         msg += " | "+earliestEventName;
-      Log(sessionIndex,msg);
+      string impactLabel = earliestImpact;
+      if(impactLabel=="")
+         impactLabel = NewsImpactLevelToText(minImpact);
 
-      string reason = "Reason: High Impact USD News at "+TimeToString(earliestEventNY,TIME_DATE|TIME_MINUTES);
+      string telegramMsg = impactLabel+" Impact "+currencyFilter+
+                           " News detected at "+TimeToString(earliestEventNY,TIME_MINUTES)+
+                           " NY";
+      if(earliestEventName!="")
+         telegramMsg += " ("+earliestEventName+")";
+      telegramMsg += " -> Session "+SessionTag(sessionIndex)+" skipped";
+
+      Log(sessionIndex,"Session skipped by news filter | "+telegramMsg);
+      SendDebugLog(telegramMsg);
+
+      string reason = "Reason: "+impactLabel+" Impact "+currencyFilter+
+                      " News at "+TimeToString(earliestEventNY,TIME_DATE|TIME_MINUTES);
       if(earliestEventName!="")
          reason += " | "+earliestEventName;
       UpdateSessionState(sessionIndex,SESSION_SKIPPED,reason);
@@ -1123,7 +1418,7 @@ void UpdateSessionRanges()
            }
         }
 
-      // Evaluate USD high-impact news once per session (after H1 range is available)
+      // Evaluate news filter once per session (after H1 range is available)
       if(gSessions[s].initialized && EnableNewsFilter && !gSessions[s].newsChecked)
          UpdateNewsFilterForSession(s,nyDate);
      }
@@ -2185,6 +2480,9 @@ int OnInit()
       gSessions[s].lastTradeDirection = DIR_NONE;
      }
 
+   if(EnableNewsFilter)
+      Log("NEWS FILTER | Ensure WebRequest URL is allowed: "+FOREX_FACTORY_ALLOWED_HOST);
+
    VerboseLog("EA initialized for symbol "+gSymbol);
    return(INIT_SUCCEEDED);
   }
@@ -2259,7 +2557,8 @@ void OnTick()
         {
          if(!gSessions[s].newsSkipLogged)
            {
-            string msg = "Skipped due to USD news at "+TimeToString(gSessions[s].newsBlockEventTimeNY,TIME_DATE|TIME_MINUTES);
+            string msg = "Session skipped due to "+NormalizeCurrencyCode(NewsCurrencyFilter)+
+                         " news at "+TimeToString(gSessions[s].newsBlockEventTimeNY,TIME_DATE|TIME_MINUTES);
             if(gSessions[s].newsBlockEventName!="")
                msg += " | "+gSessions[s].newsBlockEventName;
             Log(s,msg);
