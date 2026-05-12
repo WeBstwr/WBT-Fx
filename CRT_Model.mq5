@@ -30,6 +30,10 @@ input bool    EnableNewsFilter       = true;        // Enable high-impact USD ne
 input string  NewsCurrencyFilter     = "USD";       // Currency code to filter
 input int     NewsImpactLevel        = 3;           // 1=Low,2=Medium,3=High
 input int     NewsBufferMinutes      = 15;          // Symmetric buffer around session window
+input int     NewsCacheMinutes       = 30;          // Refresh downloaded calendar every N minutes
+input int     NewsRetryMinutes       = 3;           // Retry failed calendar downloads every N minutes
+input bool    NewsFailSafeOnError    = true;        // Skip session if calendar cannot be loaded
+input int     NewsFeedUtcOffsetHours = 0;           // Feed timestamp offset vs UTC (ForexFactory XML normally 0)
 
 //--- constants
 enum TradeDirection
@@ -168,6 +172,11 @@ struct FFNewsEvent
    string   impactLabel;
    string   eventName;
   };
+
+FFNewsEvent gCachedNewsEvents[];
+datetime    gNewsCacheLoadedServerTime  = 0;
+datetime    gNewsLastAttemptServerTime  = 0;
+bool        gNewsCacheValid             = false;
 
 
 //+------------------------------------------------------------------+
@@ -1090,13 +1099,9 @@ bool DownloadForexFactoryXml(string &xmlContent)
    return(true);
   }
 
-bool LoadForexFactoryEvents(FFNewsEvent &events[])
+bool ParseForexFactoryEventsFromXml(const string xmlContent,FFNewsEvent &events[])
   {
    ArrayResize(events,0);
-
-   string xmlContent;
-   if(!DownloadForexFactoryXml(xmlContent))
-      return(false);
 
    int cursor = 0;
    int parsed = 0;
@@ -1131,7 +1136,8 @@ bool LoadForexFactoryEvents(FFNewsEvent &events[])
       if(day>DaysInMonth(year,month))
          continue;
 
-      datetime eventUTC = BuildUtcDateTime(year,month,day,hour24,minute);
+      datetime eventUTC = BuildUtcDateTime(year,month,day,hour24,minute) -
+                          (int)MathRound((double)NewsFeedUtcOffsetHours*3600.0);
       datetime eventNY = 0;
       if(!UTCToNYTime(eventUTC,eventNY))
          continue;
@@ -1152,12 +1158,67 @@ bool LoadForexFactoryEvents(FFNewsEvent &events[])
    return(parsed>0);
   }
 
+bool EnsureForexFactoryEventsLoaded()
+  {
+   datetime now = TimeTradeServer();
+   int cacheSeconds = (int)MathMax(1,NewsCacheMinutes) * 60;
+   if(gNewsCacheValid && gNewsCacheLoadedServerTime>0 &&
+      (now-gNewsCacheLoadedServerTime) < cacheSeconds)
+      return(true);
+
+   int retrySeconds = (int)MathMax(1,NewsRetryMinutes) * 60;
+   if(gNewsLastAttemptServerTime>0 &&
+      (now-gNewsLastAttemptServerTime) < retrySeconds)
+      return(gNewsCacheValid);
+
+   gNewsLastAttemptServerTime = now;
+
+   string xmlContent;
+   if(!DownloadForexFactoryXml(xmlContent))
+     {
+      if(gNewsCacheValid)
+         VerboseLog("News filter: refresh failed; using last cached ForexFactory calendar.");
+      return(gNewsCacheValid);
+     }
+
+   FFNewsEvent parsedEvents[];
+   if(!ParseForexFactoryEventsFromXml(xmlContent,parsedEvents))
+     {
+      Log("NEWS FILTER ERROR | ForexFactory XML parsed zero usable events.");
+      return(gNewsCacheValid);
+     }
+
+   int total = ArraySize(parsedEvents);
+   ArrayResize(gCachedNewsEvents,total);
+   for(int i=0; i<total; i++)
+      gCachedNewsEvents[i] = parsedEvents[i];
+
+   gNewsCacheLoadedServerTime = now;
+   gNewsCacheValid = true;
+   VerboseLog("News filter: calendar cache refreshed. Events="+IntegerToString(total));
+   return(true);
+  }
+
+bool LoadForexFactoryEvents(FFNewsEvent &events[])
+  {
+   ArrayResize(events,0);
+   if(!EnsureForexFactoryEventsLoaded())
+      return(false);
+
+   int total = ArraySize(gCachedNewsEvents);
+   ArrayResize(events,total);
+   for(int i=0; i<total; i++)
+      events[i] = gCachedNewsEvents[i];
+
+   return(total>0);
+  }
+
 //+------------------------------------------------------------------+
 //| News filter: evaluate calendar events for this session           |
 //+------------------------------------------------------------------+
 void UpdateNewsFilterForSession(int sessionIndex,datetime nyDate)
   {
-   gSessions[sessionIndex].newsChecked          = true;
+   gSessions[sessionIndex].newsChecked          = false;
    gSessions[sessionIndex].newsBlocked          = false;
    gSessions[sessionIndex].newsSkipLogged       = false;
    gSessions[sessionIndex].newsBlockEventTimeNY = 0;
@@ -1166,23 +1227,54 @@ void UpdateNewsFilterForSession(int sessionIndex,datetime nyDate)
    if(!EnableNewsFilter)
       return;
 
-   int bufferMinutes = MathMax(0,NewsBufferMinutes);
-   int minImpact = MathMax(1,MathMin(3,NewsImpactLevel));
+   int bufferMinutes = (int)MathMax(0,NewsBufferMinutes);
+   int minImpact = (int)MathMax(1,MathMin(3,NewsImpactLevel));
    string currencyFilter = NormalizeCurrencyCode(NewsCurrencyFilter);
    if(currencyFilter=="")
       currencyFilter = "USD";
 
    datetime sessionStartNY = nyDate + gSessionConfigs[sessionIndex].rangeHour*3600;
-   datetime sessionEndNY   = sessionStartNY + 3600;
+   datetime sessionEndNY   = nyDate +
+                             gSessionConfigs[sessionIndex].tradeStartHour*3600 +
+                             gSessionConfigs[sessionIndex].tradeStartMinute*60 +
+                             SETUP_MAX_WAIT_M15_CANDLES*15*60;
    datetime windowStartNY  = sessionStartNY - bufferMinutes*60;
    datetime windowEndNY    = sessionEndNY + bufferMinutes*60;
+
+   VerboseLog(sessionIndex,"News filter window NY "+
+       TimeToString(windowStartNY,TIME_DATE|TIME_MINUTES)+" -> "+
+       TimeToString(windowEndNY,TIME_DATE|TIME_MINUTES)+
+       " | Currency="+currencyFilter+
+       " | MinImpact="+NewsImpactLevelToText(minImpact));
 
    FFNewsEvent events[];
    if(!LoadForexFactoryEvents(events))
      {
-      VerboseLog(sessionIndex,"News filter: ForexFactory XML unavailable. Session not blocked.");
+      datetime nowNY = 0;
+      ConvertServerTimeToNY(TimeTradeServer(),nowNY);
+      datetime failSafeDeadlineNY = nyDate +
+                                    gSessionConfigs[sessionIndex].tradeStartHour*3600 +
+                                    gSessionConfigs[sessionIndex].tradeStartMinute*60;
+
+      if(NewsFailSafeOnError && nowNY>=failSafeDeadlineNY)
+        {
+         gSessions[sessionIndex].newsChecked          = true;
+         gSessions[sessionIndex].newsBlocked          = true;
+         gSessions[sessionIndex].newsBlockEventTimeNY = 0;
+         gSessions[sessionIndex].newsBlockEventName   = "Calendar unavailable";
+
+         string reason = "Reason: News calendar unavailable";
+         Log(sessionIndex,"Session skipped by news filter | "+reason);
+         UpdateSessionState(sessionIndex,SESSION_SKIPPED,reason);
+        }
+      else
+        {
+         VerboseLog(sessionIndex,"News filter: ForexFactory XML unavailable. Will retry before trading.");
+        }
       return;
      }
+
+   gSessions[sessionIndex].newsChecked = true;
 
    datetime earliestEventNY = 0;
    string earliestEventName = "";
@@ -1236,6 +1328,10 @@ void UpdateNewsFilterForSession(int sessionIndex,datetime nyDate)
       if(earliestEventName!="")
          reason += " | "+earliestEventName;
       UpdateSessionState(sessionIndex,SESSION_SKIPPED,reason);
+     }
+   else
+     {
+      VerboseLog(sessionIndex,"News filter: no blocking news found for this session.");
      }
   }
 
@@ -1413,7 +1509,8 @@ void UpdateSessionRanges()
                string microLabel = StringFormat("%02d:%02d-%02d:%02d",gSessionConfigs[s].microHour,gSessionConfigs[s].microMinute,microEndHour,microEndMin);
                VerboseLog(s,"Recorded "+microLabel+" NY M15 micro-range. High="+DoubleToString(gSessions[s].high9_15,_Digits)+
                    " Low="+DoubleToString(gSessions[s].low9_15,_Digits));
-               UpdateSessionState(s,MICRO_LOCKED,"");
+               if(!gSessions[s].newsBlocked)
+                  UpdateSessionState(s,MICRO_LOCKED,"");
               }
            }
         }
@@ -2557,8 +2654,11 @@ void OnTick()
         {
          if(!gSessions[s].newsSkipLogged)
            {
-            string msg = "Session skipped due to "+NormalizeCurrencyCode(NewsCurrencyFilter)+
-                         " news at "+TimeToString(gSessions[s].newsBlockEventTimeNY,TIME_DATE|TIME_MINUTES);
+            string msg = "Session skipped due to "+NormalizeCurrencyCode(NewsCurrencyFilter)+" news";
+            if(gSessions[s].newsBlockEventTimeNY>0)
+               msg += " at "+TimeToString(gSessions[s].newsBlockEventTimeNY,TIME_DATE|TIME_MINUTES);
+            else
+               msg += " filter fail-safe";
             if(gSessions[s].newsBlockEventName!="")
                msg += " | "+gSessions[s].newsBlockEventName;
             Log(s,msg);
