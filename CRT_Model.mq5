@@ -699,6 +699,7 @@ void UpdateSessionState(int sessionIndex,SessionLifecycleState newState,string e
                        newState==TRADE_EXECUTED ||
                        newState==SESSION_COMPLETED ||
                        newState==SESSION_EXPIRED ||
+                       newState==SESSION_SKIPPED ||
                        newState==SESSION_CANCELLED);
 
       if(isSignal)
@@ -1972,6 +1973,13 @@ double CalculateStructuralSL(int sessionIndex,int direction,double entryPrice)
      }
      }
 
+   // Minimum SL distance: 50 points for XAUUSD
+   double minSLDistance = 50.0 * gPoint;
+   if(sl > 0.0 && direction == DIR_BUY && (entryPrice - sl) < minSLDistance)
+      sl = NormalizeDouble(entryPrice - minSLDistance, gDigits);
+   if(sl > 0.0 && direction == DIR_SELL && (sl - entryPrice) < minSLDistance)
+      sl = NormalizeDouble(entryPrice + minSLDistance, gDigits);
+
    return(sl);
   }
 
@@ -1985,7 +1993,7 @@ double CalculateLotSize(double entryPrice,double stopLossPrice)
 
    double accBalance = AccountInfoDouble(ACCOUNT_BALANCE);
    // Fixed risk: exactly 2% of current account balance per trade
-   double riskMoney  = accBalance * 0.02;
+   double riskMoney  = accBalance * (InpRiskPercent / 100.0);
 
    double tickSize   = SymbolInfoDouble(gSymbol,SYMBOL_TRADE_TICK_SIZE);
    double tickValue  = SymbolInfoDouble(gSymbol,SYMBOL_TRADE_TICK_VALUE);
@@ -2421,8 +2429,66 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
 //+------------------------------------------------------------------+
 void ManageOpenTrades()
   {
-   // Breakeven / partial TP1 management removed per spec (single TP only).
-   return;
+   int total = PositionsTotal();
+   for(int i = 0; i < total; i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(!PositionSelectByTicket(ticket)) continue;
+
+      string sym   = PositionGetString(POSITION_SYMBOL);
+      ulong  magic = (ulong)PositionGetInteger(POSITION_MAGIC);
+      if(sym != gSymbol || magic != InpMagicNumber) continue;
+
+      int    posType  = (int)PositionGetInteger(POSITION_TYPE);
+      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      double currentSL = PositionGetDouble(POSITION_SL);
+      double currentTP = PositionGetDouble(POSITION_TP);
+      double currentBid = SymbolInfoDouble(gSymbol, SYMBOL_BID);
+      double currentAsk = SymbolInfoDouble(gSymbol, SYMBOL_ASK);
+
+      if(openPrice <= 0 || currentTP <= 0) continue;
+
+      double slDistance = MathAbs(currentTP - openPrice) / 2.0;
+      if(slDistance <= 0) continue;
+
+      double bePrice = NormalizeDouble(openPrice, gDigits);
+
+      if(posType == POSITION_TYPE_BUY)
+      {
+         double beTrigger = openPrice + slDistance;
+         if(currentBid >= beTrigger && currentSL < bePrice)
+         {
+            MqlTradeRequest req;
+            MqlTradeResult  res;
+            ZeroMemory(req); ZeroMemory(res);
+            req.action   = TRADE_ACTION_SLTP;
+            req.symbol   = gSymbol;
+            req.sl       = bePrice;
+            req.tp       = currentTP;
+            req.position = (ulong)PositionGetInteger(POSITION_TICKET);
+            if(OrderSend(req, res))
+               VerboseLog("BE move applied. BUY ticket=" + IntegerToString((int)req.position) + " SL moved to " + DoubleToString(bePrice, gDigits));
+         }
+      }
+      else if(posType == POSITION_TYPE_SELL)
+      {
+         double beTrigger = openPrice - slDistance;
+         if(currentAsk <= beTrigger && (currentSL > bePrice || currentSL == 0))
+         {
+            MqlTradeRequest req;
+            MqlTradeResult  res;
+            ZeroMemory(req); ZeroMemory(res);
+            req.action   = TRADE_ACTION_SLTP;
+            req.symbol   = gSymbol;
+            req.sl       = bePrice;
+            req.tp       = currentTP;
+            req.position = (ulong)PositionGetInteger(POSITION_TICKET);
+            if(OrderSend(req, res))
+               VerboseLog("BE move applied. SELL ticket=" + IntegerToString((int)req.position) + " SL moved to " + DoubleToString(bePrice, gDigits));
+         }
+      }
+   }
   }
 
 //+------------------------------------------------------------------+
@@ -2490,6 +2556,30 @@ void TryExecuteEntryOnM1(int sessionIndex)
   {
    if(!gSessions[sessionIndex].obSetupActive || gSessions[sessionIndex].obDirection==DIR_NONE)
       return;
+
+   // OB expiry: cancel setup if price has not entered the OB within 3 closed M15 candles
+   if(gSessions[sessionIndex].obSourceBarTime > 0)
+   {
+      datetime t1; double o1,h1,l1,c1;
+      int candlesSinceOB = 0;
+      for(int i = 1; i <= 10; i++)
+      {
+         if(!GetCandle(gSymbol, PERIOD_M15, i, t1, o1, h1, l1, c1)) break;
+         if(t1 <= gSessions[sessionIndex].obSourceBarTime) break;
+         candlesSinceOB++;
+      }
+      if(candlesSinceOB >= 3)
+      {
+         VerboseLog(sessionIndex, "OB setup expired after 3 M15 candles. Cancelling setup.");
+         gSessions[sessionIndex].obSetupActive   = false;
+         gSessions[sessionIndex].obDirection     = DIR_NONE;
+         gSessions[sessionIndex].obIsReversal    = false;
+         gSessions[sessionIndex].obLow           = 0.0;
+         gSessions[sessionIndex].obHigh          = 0.0;
+         gSessions[sessionIndex].obSourceBarTime = 0;
+         return;
+      }
+   }
 
    // Use current bid/ask for entry price, consistent with trade direction.
    double entryPrice = (gSessions[sessionIndex].obDirection==DIR_BUY ?
@@ -2601,6 +2691,14 @@ void OnTick()
    if(gSymbol!=_Symbol)
       gSymbol = _Symbol;
 
+   // Weekend filter: skip all processing on Saturday (6) and Sunday (0)
+   {
+      MqlDateTime dtNow;
+      TimeToStruct(TimeTradeServer(), dtNow);
+      if(dtNow.day_of_week == 6 || dtNow.day_of_week == 0)
+         return;
+   }
+
    bool isConnected = (TerminalInfoInteger(TERMINAL_CONNECTED)==1);
    if(EnableTelegram && !gWasTerminalConnected && isConnected)
      {
@@ -2627,6 +2725,20 @@ void OnTick()
       Log("NY TIME ERROR | Unable to compute NY session time. Skipping tick.");
       return;
      }
+
+   // Global exposure cap: skip all new entries if 2 or more sessions already have open positions
+   {
+      int openSessionCount = 0;
+      for(int sc = 0; sc < SESSION_COUNT; sc++)
+      {
+         if(IsSessionPositionOpen(sc)) openSessionCount++;
+      }
+      if(openSessionCount >= 2)
+      {
+         VerboseLog("Global exposure cap reached (" + IntegerToString(openSessionCount) + " sessions open). Skipping new entries.");
+         return;
+      }
+   }
 
    for(int s=0; s<SESSION_COUNT; s++)
      {
