@@ -14,6 +14,9 @@ input string TelegramBotToken        = "8642823608:AAFf5gkRamU7xASnPCm4yczaFrkKR
 input string TelegramChatID          = "8642823608";
 input string TelegramSignalChannelID = "-100XXXXXXXXXX";
 input ulong   InpMagicNumber          = 900915;     // Magic number
+input bool    InpEnableSession1       = false;      // Enable Session 1 (3:15 AM NY)
+input bool    InpEnableSession2       = false;      // Enable Session 2 (6:15 AM NY)
+input bool    InpEnableSession3       = true;       // Enable Session 3 (9:15 AM NY)
 input double  InpRiskPercent          = 2.0;        // Risk per trade (% of balance)
 input bool    InpDisableTradingAfterSL    = true;   // Disable all trades after SL hit (default: true)
 input bool    InpVerboseLogging       = true;       // Verbose logging to Experts log
@@ -2288,21 +2291,30 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
    if(lots<=0.0)
       return(false);
 
+   double lotSize = lots;
+   double lotTP1 = NormalizeDouble(lotSize * 0.5, 2);
+   double lotTP2 = NormalizeDouble(lotSize * 0.5, 2);
+   if(lotTP1 < SymbolInfoDouble(gSymbol, SYMBOL_VOLUME_MIN))
+      lotTP1 = SymbolInfoDouble(gSymbol, SYMBOL_VOLUME_MIN);
+   if(lotTP2 < SymbolInfoDouble(gSymbol, SYMBOL_VOLUME_MIN))
+      lotTP2 = SymbolInfoDouble(gSymbol, SYMBOL_VOLUME_MIN);
+
    int    type = (direction==DIR_BUY ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
 
-  // SL distance and single TP at 1:2 RR
-  double slDistance = MathAbs(entryPrice - slPrice);
-  double tp;
-  if(direction==DIR_BUY)
-    tp = entryPrice + 2.0*slDistance;
-  else
-    tp = entryPrice - 2.0*slDistance;
+   double slDistance = MathAbs(entryPrice - slPrice);
+   double tp1Price   = NormalizeDouble(direction==DIR_BUY ?
+                        entryPrice + slDistance * 2.0 :
+                        entryPrice - slDistance * 2.0, gDigits);
+   double tp2Price   = NormalizeDouble(direction==DIR_BUY ?
+                        entryPrice + slDistance * 3.0 :
+                        entryPrice - slDistance * 3.0, gDigits);
 
    if(gSessions[sessionIndex].initialized)
      {
       double guide = (direction==DIR_BUY ? gSessions[sessionIndex].high8 : gSessions[sessionIndex].low8);
       VerboseLog(sessionIndex,"TP guidance. Dir="+string(direction==DIR_BUY ? "BUY" : "SELL")+
-          " TP="+DoubleToString(tp,_Digits)+
+          " TP1="+DoubleToString(tp1Price,_Digits)+
+          " TP2="+DoubleToString(tp2Price,_Digits)+
           " H1High="+DoubleToString(gSessions[sessionIndex].high8,_Digits)+
           " H1Low="+DoubleToString(gSessions[sessionIndex].low8,_Digits)+
           " Guide="+DoubleToString(guide,_Digits));
@@ -2311,62 +2323,90 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
   string dirStr = (direction==DIR_BUY ? "BUY" : "SELL");
    Log(sessionIndex,"Opening "+dirStr+" trade. Planned entry="+DoubleToString(entryPrice,_Digits)+
       " SL="+DoubleToString(slPrice,_Digits)+
-      " TP="+DoubleToString(tp,_Digits)+
+      " TP1="+DoubleToString(tp1Price,_Digits)+
+      " TP2="+DoubleToString(tp2Price,_Digits)+
        " Lots="+DoubleToString(lots,2));
-
-   MqlTradeRequest  req;
-   MqlTradeResult   res;
-   ZeroMemory(req);
-   ZeroMemory(res);
-
-   req.action      = TRADE_ACTION_DEAL;
-   req.symbol      = gSymbol;
-   req.volume      = lots;
-   req.type        = (ENUM_ORDER_TYPE)type;
-   req.price       = (type==ORDER_TYPE_BUY ? SymbolInfoDouble(gSymbol,SYMBOL_ASK)
-                                           : SymbolInfoDouble(gSymbol,SYMBOL_BID));
-   req.sl          = slPrice;
-  // Single TP at 1:2 RR
-  req.tp          = tp;
-   req.magic       = InpMagicNumber;
-   req.deviation   = 20;
-   req.type_filling= ORDER_FILLING_FOK;
-   req.type_time   = ORDER_TIME_GTC;
-   req.comment     = "9AM_CR_Model";
 
    LogTradeDecisionDiagnostics(sessionIndex,direction,entryPrice,slPrice,true,"");
 
-   if(!OrderSend(req,res) || res.retcode!=TRADE_RETCODE_DONE)
+   MqlTradeRequest req1;
+   MqlTradeResult  res1;
+   ZeroMemory(req1);
+   ZeroMemory(res1);
+   req1.action       = TRADE_ACTION_DEAL;
+   req1.symbol       = gSymbol;
+   req1.volume       = lotTP1;
+   req1.type         = (ENUM_ORDER_TYPE)type;
+   req1.price        = entryPrice;
+   req1.sl           = slPrice;
+   req1.tp           = tp1Price;
+   req1.deviation    = 10;
+   req1.magic        = InpMagicNumber;
+   req1.type_filling = ORDER_FILLING_FOK;
+   req1.type_time    = ORDER_TIME_GTC;
+   req1.comment      = "CRT_TP1";
+   bool sent1 = (OrderSend(req1,res1) && res1.retcode==TRADE_RETCODE_DONE);
+
+   MqlTradeRequest req2;
+   MqlTradeResult  res2;
+   ZeroMemory(req2);
+   ZeroMemory(res2);
+   req2.action       = TRADE_ACTION_DEAL;
+   req2.symbol       = gSymbol;
+   req2.volume       = lotTP2;
+   req2.type         = (ENUM_ORDER_TYPE)type;
+   req2.price        = entryPrice;
+   req2.sl           = slPrice;
+   req2.tp           = tp2Price;
+   req2.deviation    = 10;
+   req2.magic        = InpMagicNumber;
+   req2.type_filling = ORDER_FILLING_FOK;
+   req2.type_time    = ORDER_TIME_GTC;
+   req2.comment      = "CRT_TP2";
+   bool sent2 = (OrderSend(req2,res2) && res2.retcode==TRADE_RETCODE_DONE);
+
+   if(sent1 && sent2)
      {
-      Log(sessionIndex,"OrderSend FAILED. Retcode="+IntegerToString((int)res.retcode)+
-          " Volume="+DoubleToString(req.volume,2)+
-          " Price="+DoubleToString(req.price,_Digits));
+      VerboseLog("TP1/TP2 orders placed. Lots="+DoubleToString(lotTP1,2)+
+                 " TP1="+DoubleToString(tp1Price,gDigits)+
+                 " TP2="+DoubleToString(tp2Price,gDigits)+
+                 " SL="+DoubleToString(slPrice,gDigits));
+     }
+   else
+     {
+      VerboseLog("One or both TP orders failed. TP1 sent="+string(sent1)+
+                 " res1="+IntegerToString((int)res1.retcode)+
+                 " TP2 sent="+string(sent2)+
+                 " res2="+IntegerToString((int)res2.retcode));
       return(false);
      }
 
-   Log(sessionIndex,"OrderSend SUCCESS. Ticket="+IntegerToString((int)res.order)+
-       " Price="+DoubleToString(req.price,_Digits)+
-       " SL="+DoubleToString(req.sl,_Digits)+
-      " TP="+DoubleToString(req.tp,_Digits));
+   Log(sessionIndex,"OrderSend SUCCESS. TP1 Ticket="+IntegerToString((int)res1.order)+
+       " TP2 Ticket="+IntegerToString((int)res2.order)+
+       " Price="+DoubleToString(entryPrice,_Digits)+
+       " SL="+DoubleToString(slPrice,_Digits)+
+       " TP1="+DoubleToString(tp1Price,_Digits)+
+       " TP2="+DoubleToString(tp2Price,_Digits));
 
    // Mark that a trade has been executed for this NY session/day
    gSessions[sessionIndex].tradeExecutedToday = true;
    gSessions[sessionIndex].tradeNYDate        = gSessions[sessionIndex].nyDate;
-   gSessions[sessionIndex].tradeOrderTicket   = (ulong)res.order;
+   gSessions[sessionIndex].tradeOrderTicket   = (ulong)res1.order;
    gSessions[sessionIndex].tradePositionId    = 0;
    gSessions[sessionIndex].lastTradeDirection = direction;
 
-   string execInfo = "Entry: "+DoubleToString(req.price,_Digits)+
-                     "\nSL: "+DoubleToString(req.sl,_Digits)+
-                     "\nTP: "+DoubleToString(req.tp,_Digits)+
+   string execInfo = "Entry: "+DoubleToString(entryPrice,_Digits)+
+                     "\nSL: "+DoubleToString(slPrice,_Digits)+
+                     "\nTP1: "+DoubleToString(tp1Price,_Digits)+
+                     "\nTP2: "+DoubleToString(tp2Price,_Digits)+
                      "\nLot: "+DoubleToString(lots,2);
    UpdateSessionState(sessionIndex,TRADE_EXECUTED,execInfo);
 
-   if(res.deal>0)
+   if(res1.deal>0)
      {
       datetime now = TimeTradeServer();
       HistorySelect(now-86400,now);
-      long posId = HistoryDealGetInteger(res.deal,DEAL_POSITION_ID);
+      long posId = HistoryDealGetInteger(res1.deal,DEAL_POSITION_ID);
       if(posId>0)
          gSessions[sessionIndex].tradePositionId = (ulong)posId;
      }
@@ -2571,15 +2611,11 @@ void TryExecuteEntryOnM1(int sessionIndex)
 
    if(gSessions[sessionIndex].obDirection==DIR_BUY)
      {
-      double distNow  = MathAbs(rsiLast - oversold);
-      double distPrev = MathAbs(rsiPrev - oversold);
-      rsiConfirmed = (movingDown && (rsiLast<=oversold || distNow < distPrev));
+      rsiConfirmed = (rsiLast<=oversold);
      }
    else if(gSessions[sessionIndex].obDirection==DIR_SELL)
      {
-      double distNow  = MathAbs(rsiLast - overbought);
-      double distPrev = MathAbs(rsiPrev - overbought);
-      rsiConfirmed = (movingUp && (rsiLast>=overbought || distNow < distPrev));
+      rsiConfirmed = (rsiLast>=overbought);
      }
 
    VerboseLog(sessionIndex,"RSI M1 directional check. Dir="+string(gSessions[sessionIndex].obDirection==DIR_BUY ? "BUY" : "SELL")+
@@ -2690,6 +2726,11 @@ void OnTick()
 
    for(int s=0; s<SESSION_COUNT; s++)
      {
+
+      // Skip this session entirely if disabled via input flag
+      if(s==0 && !InpEnableSession1) continue;
+      if(s==1 && !InpEnableSession2) continue;
+      if(s==2 && !InpEnableSession3) continue;
 
       // Check if any SL was hit for this session and enforce safety rules
       UpdateSLStateFromHistory(s);
