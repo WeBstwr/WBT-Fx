@@ -1971,6 +1971,12 @@ double CalculateStructuralSL(int sessionIndex,int direction,double entryPrice)
    else if(sl>0.0 && direction==DIR_SELL && (sl-entryPrice)<minSLDistance)
       sl = NormalizeDouble(entryPrice+minSLDistance,gDigits);
 
+   double maxSLDistance = 1500.0 * gPoint;
+   if(sl>0.0 && direction==DIR_BUY && (entryPrice-sl)>maxSLDistance)
+      sl = NormalizeDouble(entryPrice-maxSLDistance,gDigits);
+   else if(sl>0.0 && direction==DIR_SELL && (sl-entryPrice)>maxSLDistance)
+      sl = NormalizeDouble(entryPrice+maxSLDistance,gDigits);
+
    return(sl);
   }
 
