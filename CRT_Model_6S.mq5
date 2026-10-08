@@ -10,12 +10,12 @@
 
 //--- input parameters
 input bool   EnableTelegram          = true;
-input string TelegramBotToken        = "8642823608:AAFf5gkRamU7xASnPCm4yczaFrkKRXnwpRU";
-input string TelegramChatID          = "8642823608";
-input string TelegramSignalChannelID = "-100XXXXXXXXXX";
+input string TelegramBotToken        = "8642823608:AAFoKeg-LXN-IWIA3rQbkF2vEN8mXSBiZkY";
+input string TelegramChatID          = "1891725161";
+input string TelegramSignalChannelID = "-1003879295186";
 input ulong   InpMagicNumber          = 900915;     // Magic number
-input bool    InpEnableSession1       = false;      // Enable Session 1 (3:15 AM NY)
-input bool    InpEnableSession2       = false;      // Enable Session 2 (6:15 AM NY)
+input bool    InpEnableSession1       = true;      // Enable Session 1 (3:15 AM NY)
+input bool    InpEnableSession2       = true;      // Enable Session 2 (6:15 AM NY)
 input bool    InpEnableSession3       = true;       // Enable Session 3 (9:15 AM NY)
 input bool    InpEnableSession4       = true;       // Enable Session 4 (12:15 PM NY)
 input bool    InpEnableSession5       = true;       // Enable Session 5 (3:15 PM NY)
@@ -534,21 +534,21 @@ bool SendTelegramRequest(string chat_id,string message)
    if(MQLInfoInteger(MQL_TESTER)==1)
       return(false);
 
-   string url  = "https://api.telegram.org/bot"+TelegramBotToken+"/sendMessage";
-   string post = "chat_id="+chat_id+"&text="+UrlEncode(message);
+string url  = "https://api.telegram.org/bot"+TelegramBotToken+"/sendMessage";
+string post = "chat_id="+chat_id+"&text="+UrlEncode(message);
 
-   uchar data[];
-   StringToCharArray(post,data,0,WHOLE_ARRAY,CP_UTF8);
-   int dataSize = ArraySize(data);
-   if(dataSize>0 && data[dataSize-1]==0)
-      ArrayResize(data,dataSize-1);
+uchar data[];
+StringToCharArray(post,data,0,WHOLE_ARRAY,CP_UTF8);
+int dataSize = ArraySize(data);
+if(dataSize>0 && data[dataSize-1]==0)
+   ArrayResize(data,dataSize-1);
 
-   uchar  result[];
-   string result_headers;
-   string headers = "Content-Type: application/x-www-form-urlencoded\r\n";
+uchar  result[];
+string result_headers;
+string headers = "Content-Type: application/x-www-form-urlencoded\r\n";
 
-   ResetLastError();
-   int res = WebRequest("POST",url,headers,5000,data,result,result_headers);
+ResetLastError();
+int res = WebRequest("POST",url,headers,5000,data,result,result_headers);
    if(res==-1)
      {
       Print("Telegram WebRequest failed. Error="+IntegerToString(GetLastError()));
