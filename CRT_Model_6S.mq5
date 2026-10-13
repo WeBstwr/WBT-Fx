@@ -22,6 +22,7 @@ input bool    InpEnableSession5       = true;       // Enable Session 5 (3:15 PM
 input bool    InpEnableSession6       = true;       // Enable Session 6 (6:15 PM NY)
 input double  InpRiskPercent          = 2.0;        // Risk per trade (% of balance)
 input int     InpMaxConcurrentTrades  = 2;          // Max total open trades across all sessions
+input int     InpMaxStartupDelayMinutes = 5;        // Session auto-cancelled if EA (re)started more than N minutes after its range-hour began
 input bool    InpDisableTradingAfterSL    = true;   // Disable all trades after SL hit (default: true)
 input bool    InpVerboseLogging       = true;       // Verbose logging to Experts log
 // Note: Time handling is now UTC-based and deterministic. These inputs are kept for backward compatibility
@@ -126,6 +127,7 @@ struct SessionState
    datetime tradeNYDate;           // NY date of day when trade executed
    ulong    tradeOrderTicket;      // last trade order ticket for this session
    ulong    tradePositionId;       // position identifier for this session trade
+   ulong    tradePositionId2;      // position identifier for this session's TP2 leg
 
    // anchor / OB-based execution state (spec 2026-02 update)
    bool     microRangeInitialized;  // true once micro-range anchor is recorded
@@ -170,6 +172,7 @@ double   gNyUtcOffsetHours     = -4.0;  // NY - UTC (logging only, DST-aware)
 int      gServerToNyOffsetHrs  = 7;     // Server - NY (logging only, UTC-based calc)
 bool     gWasTerminalConnected = true;
 datetime gLastDailySummaryNYDate = 0;
+datetime gEAInitServerTime = 0;
 const string FOREX_FACTORY_NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.xml";
 const string FOREX_FACTORY_ALLOWED_HOST = "https://nfs.faireconomy.media";
 
@@ -702,19 +705,18 @@ void UpdateSessionState(int sessionIndex,SessionLifecycleState newState,string e
          gSessions[sessionIndex].dailySummaryNYDate = gSessions[sessionIndex].nyDate;
         }
      }
-   string msg = BuildSessionMessage(sessionIndex,newState,extraInfo);
-   if(msg!="")
-     {
-      bool isSignal = (newState==SETUP_LOCKED ||
-                       newState==TRADE_EXECUTED ||
-                       newState==SESSION_COMPLETED ||
-                       newState==SESSION_EXPIRED ||
-                       newState==SESSION_CANCELLED);
+   bool isSignal = (newState==SETUP_LOCKED ||
+                    newState==TRADE_EXECUTED ||
+                    newState==SESSION_COMPLETED ||
+                    newState==SESSION_EXPIRED ||
+                    newState==SESSION_SKIPPED ||
+                    newState==SESSION_CANCELLED);
 
-      if(isSignal)
+   if(isSignal)
+     {
+      string msg = BuildSessionMessage(sessionIndex,newState,extraInfo);
+      if(msg!="")
          SendSignal(msg);
-      else
-         SendDebugLog(msg);
      }
   }
 
@@ -1331,7 +1333,6 @@ void UpdateNewsFilterForSession(int sessionIndex,datetime nyDate)
       telegramMsg += " -> Session "+SessionTag(sessionIndex)+" skipped";
 
       Log(sessionIndex,"Session skipped by news filter | "+telegramMsg);
-      SendDebugLog(telegramMsg);
 
       string reason = "Reason: "+impactLabel+" Impact "+currencyFilter+
                       " News at "+TimeToString(earliestEventNY,TIME_DATE|TIME_MINUTES);
@@ -1390,6 +1391,8 @@ void ResetSessionState(int sessionIndex,datetime nyDate)
    gSessions[sessionIndex].dailySummaryNYDate      = nyDate;
    gSessions[sessionIndex].tradeExecutedToday      = false;
    gSessions[sessionIndex].tradeNYDate             = nyDate;
+   gSessions[sessionIndex].tradePositionId         = 0;
+   gSessions[sessionIndex].tradePositionId2        = 0;
    gSessions[sessionIndex].h1Bias                  = DIR_NONE;
    gSessions[sessionIndex].noBreakoutToday         = false;
    gSessions[sessionIndex].m15ObservationState     = 0;
@@ -1424,6 +1427,28 @@ void ResetSessionState(int sessionIndex,datetime nyDate)
       VerboseLog(sessionIndex,"New NY session started. NY date = "+(string)nyDate);
       gSessions[sessionIndex].lastLoggedNYDate = nyDate;
       UpdateSessionState(sessionIndex,SESSION_STARTED,"");
+     }
+
+   datetime initNY;
+   if(ConvertServerTimeToNY(gEAInitServerTime,initNY))
+     {
+      MqlDateTime initStruct;
+      TimeToStruct(initNY,initStruct);
+      initStruct.hour = 0;
+      initStruct.min  = 0;
+      initStruct.sec  = 0;
+      datetime initNYDate = StructToTime(initStruct);
+      datetime maxAllowedStartNY = nyDate +
+                                   gSessionConfigs[sessionIndex].rangeHour*3600 +
+                                   InpMaxStartupDelayMinutes*60;
+
+      if(initNYDate==nyDate && initNY>maxAllowedStartNY)
+        {
+         gSessions[sessionIndex].allTradingDisabled = true;
+         UpdateSessionState(sessionIndex,SESSION_CANCELLED,
+            "Reason: EA started more than "+IntegerToString(InpMaxStartupDelayMinutes)+
+            " minutes after session range hour; data may be incomplete");
+        }
      }
   }
 
@@ -2081,9 +2106,13 @@ int CountOpenPositions()
 //+------------------------------------------------------------------+
 bool IsSessionPositionOpen(int sessionIndex)
   {
-   if(gSessions[sessionIndex].tradePositionId==0)
+   ulong trackedId1 = gSessions[sessionIndex].tradePositionId;
+   ulong trackedId2 = gSessions[sessionIndex].tradePositionId2;
+   if(trackedId1==0 && trackedId2==0)
       return(false);
 
+   bool found1 = false;
+   bool found2 = false;
    int total = PositionsTotal();
    for(int i=0;i<total;i++)
      {
@@ -2097,14 +2126,32 @@ bool IsSessionPositionOpen(int sessionIndex)
          continue;
 
       ulong posId = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
-      if(posId==gSessions[sessionIndex].tradePositionId)
-         return(true);
+      if(trackedId1!=0 && posId==trackedId1)
+         found1 = true;
+      if(trackedId2!=0 && posId==trackedId2)
+         found2 = true;
      }
 
-   // Position no longer open; clear tracked identifiers
-   gSessions[sessionIndex].tradePositionId = 0;
-   gSessions[sessionIndex].tradeOrderTicket = 0;
-   return(false);
+   if(trackedId1!=0 && !found1)
+      gSessions[sessionIndex].tradePositionId = 0;
+   if(trackedId2!=0 && !found2)
+      gSessions[sessionIndex].tradePositionId2 = 0;
+
+   return(found1 || found2);
+  }
+
+//+------------------------------------------------------------------+
+//| Count sessions with at least one live trade leg                  |
+//+------------------------------------------------------------------+
+int CountOpenTradeSessions()
+  {
+   int count = 0;
+   for(int s=0; s<SESSION_COUNT; s++)
+     {
+      if(IsSessionPositionOpen(s))
+         count++;
+     }
+   return(count);
   }
 
 //+------------------------------------------------------------------+
@@ -2406,6 +2453,7 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
    gSessions[sessionIndex].tradeNYDate        = gSessions[sessionIndex].nyDate;
    gSessions[sessionIndex].tradeOrderTicket   = (ulong)res1.order;
    gSessions[sessionIndex].tradePositionId    = 0;
+   gSessions[sessionIndex].tradePositionId2   = 0;
    gSessions[sessionIndex].lastTradeDirection = direction;
 
    string execInfo = "Entry: "+DoubleToString(entryPrice,_Digits)+
@@ -2443,6 +2491,43 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
          if(MathAbs((double)(posTime-now))<=5)
            {
             gSessions[sessionIndex].tradePositionId = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+            break;
+           }
+        }
+     }
+
+   if(res2.deal>0)
+     {
+      datetime now = TimeTradeServer();
+      HistorySelect(now-86400,now);
+      long posId = HistoryDealGetInteger(res2.deal,DEAL_POSITION_ID);
+      if(posId>0)
+         gSessions[sessionIndex].tradePositionId2 = (ulong)posId;
+     }
+
+   if(gSessions[sessionIndex].tradePositionId2==0)
+     {
+      datetime now = TimeTradeServer();
+      int total = PositionsTotal();
+      for(int i=0;i<total;i++)
+        {
+         ulong ticket = PositionGetTicket(i);
+         if(ticket==0) continue;
+         if(!PositionSelectByTicket(ticket)) continue;
+
+         string sym   = PositionGetString(POSITION_SYMBOL);
+         ulong  magic = (ulong)PositionGetInteger(POSITION_MAGIC);
+         if(sym!=gSymbol || magic!=InpMagicNumber)
+            continue;
+
+         string comment = PositionGetString(POSITION_COMMENT);
+         if(comment!="CRT_TP2")
+            continue;
+
+         datetime posTime = (datetime)PositionGetInteger(POSITION_TIME);
+         if(MathAbs((double)(posTime-now))<=5)
+           {
+            gSessions[sessionIndex].tradePositionId2 = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
             break;
            }
         }
@@ -2647,10 +2732,10 @@ void TryExecuteEntryOnM1(int sessionIndex)
    if(slPrice<=0.0)
       return;
 
-   int openPositions = CountOpenPositions();
-   if(openPositions>=InpMaxConcurrentTrades)
+   int openTradeSessions = CountOpenTradeSessions();
+   if(openTradeSessions>=InpMaxConcurrentTrades)
      {
-      VerboseLog(sessionIndex,"Max concurrent trade cap reached. OpenPositions="+IntegerToString(openPositions)+
+      VerboseLog(sessionIndex,"Max concurrent trade cap reached. OpenTradeSessions="+IntegerToString(openTradeSessions)+
           " Cap="+IntegerToString(InpMaxConcurrentTrades)+". Entry attempt skipped; OB setup remains active.");
       return;
      }
@@ -2677,6 +2762,7 @@ int OnInit()
    gPoint  = SymbolInfoDouble(gSymbol,SYMBOL_POINT);
 
    RefreshOffsets();
+   gEAInitServerTime = TimeTradeServer();
    gWasTerminalConnected = (TerminalInfoInteger(TERMINAL_CONNECTED)==1);
    gLastDailySummaryNYDate = 0;
 
