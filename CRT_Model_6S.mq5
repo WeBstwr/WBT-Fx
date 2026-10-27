@@ -127,7 +127,6 @@ struct SessionState
    datetime tradeNYDate;           // NY date of day when trade executed
    ulong    tradeOrderTicket;      // last trade order ticket for this session
    ulong    tradePositionId;       // position identifier for this session trade
-   ulong    tradePositionId2;      // position identifier for this session's TP2 leg
 
    // anchor / OB-based execution state (spec 2026-02 update)
    bool     microRangeInitialized;  // true once micro-range anchor is recorded
@@ -1392,7 +1391,6 @@ void ResetSessionState(int sessionIndex,datetime nyDate)
    gSessions[sessionIndex].tradeExecutedToday      = false;
    gSessions[sessionIndex].tradeNYDate             = nyDate;
    gSessions[sessionIndex].tradePositionId         = 0;
-   gSessions[sessionIndex].tradePositionId2        = 0;
    gSessions[sessionIndex].h1Bias                  = DIR_NONE;
    gSessions[sessionIndex].noBreakoutToday         = false;
    gSessions[sessionIndex].m15ObservationState     = 0;
@@ -2106,13 +2104,9 @@ int CountOpenPositions()
 //+------------------------------------------------------------------+
 bool IsSessionPositionOpen(int sessionIndex)
   {
-   ulong trackedId1 = gSessions[sessionIndex].tradePositionId;
-   ulong trackedId2 = gSessions[sessionIndex].tradePositionId2;
-   if(trackedId1==0 && trackedId2==0)
+   if(gSessions[sessionIndex].tradePositionId==0)
       return(false);
 
-   bool found1 = false;
-   bool found2 = false;
    int total = PositionsTotal();
    for(int i=0;i<total;i++)
      {
@@ -2126,18 +2120,13 @@ bool IsSessionPositionOpen(int sessionIndex)
          continue;
 
       ulong posId = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
-      if(trackedId1!=0 && posId==trackedId1)
-         found1 = true;
-      if(trackedId2!=0 && posId==trackedId2)
-         found2 = true;
+      if(posId==gSessions[sessionIndex].tradePositionId)
+         return(true);
      }
 
-   if(trackedId1!=0 && !found1)
-      gSessions[sessionIndex].tradePositionId = 0;
-   if(trackedId2!=0 && !found2)
-      gSessions[sessionIndex].tradePositionId2 = 0;
-
-   return(found1 || found2);
+   gSessions[sessionIndex].tradePositionId = 0;
+   gSessions[sessionIndex].tradeOrderTicket = 0;
+   return(false);
   }
 
 //+------------------------------------------------------------------+
@@ -2340,7 +2329,7 @@ void LogTradeDecisionDiagnostics(int sessionIndex,int direction,double entryPric
   }
 
 //+------------------------------------------------------------------+
-//| Send trade with TP1/TP2 and management via virtual levels        |
+//| Send trade with one TP and one SL                                |
 //+------------------------------------------------------------------+
 bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
   {
@@ -2351,30 +2340,18 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
    if(lots<=0.0)
       return(false);
 
-   double lotSize = lots;
-   double lotTP1 = NormalizeDouble(lotSize * 0.5, 2);
-   double lotTP2 = NormalizeDouble(lotSize * 0.5, 2);
-   if(lotTP1 < SymbolInfoDouble(gSymbol, SYMBOL_VOLUME_MIN))
-      lotTP1 = SymbolInfoDouble(gSymbol, SYMBOL_VOLUME_MIN);
-   if(lotTP2 < SymbolInfoDouble(gSymbol, SYMBOL_VOLUME_MIN))
-      lotTP2 = SymbolInfoDouble(gSymbol, SYMBOL_VOLUME_MIN);
-
    int    type = (direction==DIR_BUY ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
 
    double slDistance = MathAbs(entryPrice - slPrice);
-   double tp1Price   = NormalizeDouble(direction==DIR_BUY ?
+   double tpPrice    = NormalizeDouble(direction==DIR_BUY ?
                         entryPrice + slDistance * 2.0 :
                         entryPrice - slDistance * 2.0, gDigits);
-   double tp2Price   = NormalizeDouble(direction==DIR_BUY ?
-                        entryPrice + slDistance * 3.0 :
-                        entryPrice - slDistance * 3.0, gDigits);
 
    if(gSessions[sessionIndex].initialized)
      {
       double guide = (direction==DIR_BUY ? gSessions[sessionIndex].high8 : gSessions[sessionIndex].low8);
       VerboseLog(sessionIndex,"TP guidance. Dir="+string(direction==DIR_BUY ? "BUY" : "SELL")+
-          " TP1="+DoubleToString(tp1Price,_Digits)+
-          " TP2="+DoubleToString(tp2Price,_Digits)+
+          " TP="+DoubleToString(tpPrice,_Digits)+
           " H1High="+DoubleToString(gSessions[sessionIndex].high8,_Digits)+
           " H1Low="+DoubleToString(gSessions[sessionIndex].low8,_Digits)+
           " Guide="+DoubleToString(guide,_Digits));
@@ -2383,9 +2360,8 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
   string dirStr = (direction==DIR_BUY ? "BUY" : "SELL");
    Log(sessionIndex,"Opening "+dirStr+" trade. Planned entry="+DoubleToString(entryPrice,_Digits)+
       " SL="+DoubleToString(slPrice,_Digits)+
-      " TP1="+DoubleToString(tp1Price,_Digits)+
-      " TP2="+DoubleToString(tp2Price,_Digits)+
-       " Lots="+DoubleToString(lots,2));
+      " TP="+DoubleToString(tpPrice,_Digits)+
+      " Lots="+DoubleToString(lots,2));
 
    LogTradeDecisionDiagnostics(sessionIndex,direction,entryPrice,slPrice,true,"");
 
@@ -2395,71 +2371,46 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
    ZeroMemory(res1);
    req1.action       = TRADE_ACTION_DEAL;
    req1.symbol       = gSymbol;
-   req1.volume       = lotTP1;
+   req1.volume       = lots;
    req1.type         = (ENUM_ORDER_TYPE)type;
    req1.price        = entryPrice;
    req1.sl           = slPrice;
-   req1.tp           = tp1Price;
+   req1.tp           = tpPrice;
    req1.deviation    = 10;
    req1.magic        = InpMagicNumber;
    req1.type_filling = ORDER_FILLING_FOK;
    req1.type_time    = ORDER_TIME_GTC;
-   req1.comment      = "CRT_TP1";
+   req1.comment      = "CRT_TRADE";
    bool sent1 = (OrderSend(req1,res1) && res1.retcode==TRADE_RETCODE_DONE);
 
-   MqlTradeRequest req2;
-   MqlTradeResult  res2;
-   ZeroMemory(req2);
-   ZeroMemory(res2);
-   req2.action       = TRADE_ACTION_DEAL;
-   req2.symbol       = gSymbol;
-   req2.volume       = lotTP2;
-   req2.type         = (ENUM_ORDER_TYPE)type;
-   req2.price        = entryPrice;
-   req2.sl           = slPrice;
-   req2.tp           = tp2Price;
-   req2.deviation    = 10;
-   req2.magic        = InpMagicNumber;
-   req2.type_filling = ORDER_FILLING_FOK;
-   req2.type_time    = ORDER_TIME_GTC;
-   req2.comment      = "CRT_TP2";
-   bool sent2 = (OrderSend(req2,res2) && res2.retcode==TRADE_RETCODE_DONE);
-
-   if(sent1 && sent2)
+   if(sent1)
      {
-      VerboseLog("TP1/TP2 orders placed. Lots="+DoubleToString(lotTP1,2)+
-                 " TP1="+DoubleToString(tp1Price,gDigits)+
-                 " TP2="+DoubleToString(tp2Price,gDigits)+
+      VerboseLog("Trade order placed. Lots="+DoubleToString(lots,2)+
+                 " TP="+DoubleToString(tpPrice,gDigits)+
                  " SL="+DoubleToString(slPrice,gDigits));
      }
    else
      {
-      VerboseLog("One or both TP orders failed. TP1 sent="+string(sent1)+
-                 " res1="+IntegerToString((int)res1.retcode)+
-                 " TP2 sent="+string(sent2)+
-                 " res2="+IntegerToString((int)res2.retcode));
+      VerboseLog("Trade order failed. Sent="+string(sent1)+
+                 " Retcode="+IntegerToString((int)res1.retcode));
       return(false);
      }
 
-   Log(sessionIndex,"OrderSend SUCCESS. TP1 Ticket="+IntegerToString((int)res1.order)+
-       " TP2 Ticket="+IntegerToString((int)res2.order)+
+   Log(sessionIndex,"OrderSend SUCCESS. Ticket="+IntegerToString((int)res1.order)+
        " Price="+DoubleToString(entryPrice,_Digits)+
        " SL="+DoubleToString(slPrice,_Digits)+
-       " TP1="+DoubleToString(tp1Price,_Digits)+
-       " TP2="+DoubleToString(tp2Price,_Digits));
+       " TP="+DoubleToString(tpPrice,_Digits));
 
    // Mark that a trade has been executed for this NY session/day
    gSessions[sessionIndex].tradeExecutedToday = true;
    gSessions[sessionIndex].tradeNYDate        = gSessions[sessionIndex].nyDate;
    gSessions[sessionIndex].tradeOrderTicket   = (ulong)res1.order;
    gSessions[sessionIndex].tradePositionId    = 0;
-   gSessions[sessionIndex].tradePositionId2   = 0;
    gSessions[sessionIndex].lastTradeDirection = direction;
 
    string execInfo = "Entry: "+DoubleToString(entryPrice,_Digits)+
                      "\nSL: "+DoubleToString(slPrice,_Digits)+
-                     "\nTP1: "+DoubleToString(tp1Price,_Digits)+
-                     "\nTP2: "+DoubleToString(tp2Price,_Digits)+
+                     "\nTP: "+DoubleToString(tpPrice,_Digits)+
                      "\nLot: "+DoubleToString(lots,2);
    UpdateSessionState(sessionIndex,TRADE_EXECUTED,execInfo);
 
@@ -2491,43 +2442,6 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
          if(MathAbs((double)(posTime-now))<=5)
            {
             gSessions[sessionIndex].tradePositionId = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
-            break;
-           }
-        }
-     }
-
-   if(res2.deal>0)
-     {
-      datetime now = TimeTradeServer();
-      HistorySelect(now-86400,now);
-      long posId = HistoryDealGetInteger(res2.deal,DEAL_POSITION_ID);
-      if(posId>0)
-         gSessions[sessionIndex].tradePositionId2 = (ulong)posId;
-     }
-
-   if(gSessions[sessionIndex].tradePositionId2==0)
-     {
-      datetime now = TimeTradeServer();
-      int total = PositionsTotal();
-      for(int i=0;i<total;i++)
-        {
-         ulong ticket = PositionGetTicket(i);
-         if(ticket==0) continue;
-         if(!PositionSelectByTicket(ticket)) continue;
-
-         string sym   = PositionGetString(POSITION_SYMBOL);
-         ulong  magic = (ulong)PositionGetInteger(POSITION_MAGIC);
-         if(sym!=gSymbol || magic!=InpMagicNumber)
-            continue;
-
-         string comment = PositionGetString(POSITION_COMMENT);
-         if(comment!="CRT_TP2")
-            continue;
-
-         datetime posTime = (datetime)PositionGetInteger(POSITION_TIME);
-         if(MathAbs((double)(posTime-now))<=5)
-           {
-            gSessions[sessionIndex].tradePositionId2 = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
             break;
            }
         }
