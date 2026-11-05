@@ -23,6 +23,9 @@ input bool    InpEnableSession6       = true;       // Enable Session 6 (6:15 PM
 input double  InpRiskPercent          = 2.0;        // Risk per trade (% of balance)
 input int     InpMaxConcurrentTrades  = 2;          // Max total open trades across all sessions
 input int     InpMaxStartupDelayMinutes = 5;        // Session auto-cancelled if EA (re)started more than N minutes after its range-hour began
+input int     InpSetupDetectWindowCandles = 4;      // Closed M15 candles after trade start in which a setup may lock
+input int     InpOBEntryWindowCandles     = 8;      // Closed M15 candles after the setup candle in which entry is allowed
+input bool    InpEnableH1Invalidation     = false;  // Cancel setup if price touches session H1 high/low after setup lock
 input bool    InpDisableTradingAfterSL    = true;   // Disable all trades after SL hit (default: true)
 input bool    InpVerboseLogging       = true;       // Verbose logging to Experts log
 // Note: Time handling is now UTC-based and deterministic. These inputs are kept for backward compatibility
@@ -51,7 +54,10 @@ enum TradeDirection
    DIR_SELL = -1
   };
 
-const int SETUP_MAX_WAIT_M15_CANDLES = 3; // messaging only
+int SessionWindowMinutes()
+  {
+   return((InpSetupDetectWindowCandles + InpOBEntryWindowCandles) * 15);
+  }
 
 //--- session lifecycle (telegram notifications)
 enum SessionLifecycleState
@@ -172,6 +178,7 @@ int      gServerToNyOffsetHrs  = 7;     // Server - NY (logging only, UTC-based 
 bool     gWasTerminalConnected = true;
 datetime gLastDailySummaryNYDate = 0;
 datetime gEAInitServerTime = 0;
+bool     gRecoveryDone = false;
 const string FOREX_FACTORY_NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.xml";
 const string FOREX_FACTORY_ALLOWED_HOST = "https://nfs.faireconomy.media";
 
@@ -443,7 +450,7 @@ string BuildMaxWaitInfo(datetime setupBarTime)
    datetime ny_time;
    if(!ConvertServerTimeToNY(setupBarTime,ny_time))
       return("Max Wait: Until NY time unavailable");
-   datetime ny_expire = ny_time + (SETUP_MAX_WAIT_M15_CANDLES*15*60);
+   datetime ny_expire = ny_time + ((InpOBEntryWindowCandles+1)*15*60);
    MqlDateTime s;
    TimeToStruct(ny_expire,s);
    return("Max Wait: Until "+StringFormat("%02d:%02d NY",s.hour,s.min));
@@ -1248,7 +1255,7 @@ void UpdateNewsFilterForSession(int sessionIndex,datetime nyDate)
    datetime sessionEndNY   = nyDate +
                              gSessionConfigs[sessionIndex].tradeStartHour*3600 +
                              gSessionConfigs[sessionIndex].tradeStartMinute*60 +
-                             SETUP_MAX_WAIT_M15_CANDLES*15*60;
+                             SessionWindowMinutes()*60;
    datetime windowStartNY  = sessionStartNY - bufferMinutes*60;
    datetime windowEndNY    = sessionEndNY + bufferMinutes*60;
 
@@ -1471,13 +1478,13 @@ void UpdateSessionRanges()
      {
 
       // Detect new NY day per session
-      if(!gSessions[s].initialized || gSessions[s].nyDate!=nyDate)
+      if(gSessions[s].nyDate!=nyDate)
          ResetSessionState(s,nyDate);
 
       // H1 range: closed H1 candle that opens at session rangeHour (covers rangeHour–rangeHour+1).
-      if(!gSessions[s].initialized)
+      if(!gSessions[s].initialized && (nyHour*60+nyMin) >= (gSessionConfigs[s].rangeHour+1)*60)
         {
-         for(int i=0;i<10 && !gSessions[s].initialized;i++)
+         for(int i=1;i<=30 && !gSessions[s].initialized;i++)
            {
             datetime t;
             double o,h,l,c;
@@ -1509,9 +1516,9 @@ void UpdateSessionRanges()
         }
 
       // Micro-range: first M15 candle that opens at session microHour:microMinute for this day.
-      if(!gSessions[s].hasMicroRange)
+      if(!gSessions[s].hasMicroRange && (nyHour*60+nyMin) >= (gSessionConfigs[s].microHour*60+gSessionConfigs[s].microMinute+15))
         {
-         for(int i=0;i<20 && !gSessions[s].hasMicroRange;i++)
+         for(int i=1;i<=120 && !gSessions[s].hasMicroRange;i++)
            {
             datetime t;
             double o,h,l,c;
@@ -1673,6 +1680,14 @@ void DetectSetupOnClosedBar(int sessionIndex,int &direction,bool &isReversal)
       return;
    if(barNYH<gSessionConfigs[sessionIndex].tradeStartHour || (barNYH==gSessionConfigs[sessionIndex].tradeStartHour && barNYM<gSessionConfigs[sessionIndex].tradeStartMinute))
       return;
+
+   int barMinutes   = barNYH*60 + barNYM;
+   int startMinutes = gSessionConfigs[sessionIndex].tradeStartHour*60 + gSessionConfigs[sessionIndex].tradeStartMinute;
+   if(barMinutes >= startMinutes + InpSetupDetectWindowCandles*15)
+     {
+      UpdateSessionState(sessionIndex,SESSION_EXPIRED,"Reason: No setup within detection window");
+      return;
+     }
 
    // Prevent re-processing same closed M15 bar
    if(t==gSessions[sessionIndex].lastProcessedBarTime)
@@ -2130,20 +2145,6 @@ bool IsSessionPositionOpen(int sessionIndex)
   }
 
 //+------------------------------------------------------------------+
-//| Count sessions with at least one live trade leg                  |
-//+------------------------------------------------------------------+
-int CountOpenTradeSessions()
-  {
-   int count = 0;
-   for(int s=0; s<SESSION_COUNT; s++)
-     {
-      if(IsSessionPositionOpen(s))
-         count++;
-     }
-   return(count);
-  }
-
-//+------------------------------------------------------------------+
 //| Check recent history for SL hit on this session                  |
 //+------------------------------------------------------------------+
 void UpdateSLStateFromHistory(int sessionIndex)
@@ -2380,7 +2381,7 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
    req1.magic        = InpMagicNumber;
    req1.type_filling = ORDER_FILLING_FOK;
    req1.type_time    = ORDER_TIME_GTC;
-   req1.comment      = "CRT_TRADE";
+   req1.comment      = "CRT_S"+IntegerToString(sessionIndex+1);
    bool sent1 = (OrderSend(req1,res1) && res1.retcode==TRADE_RETCODE_DONE);
 
    if(sent1)
@@ -2517,6 +2518,9 @@ void ManageOpenTrades()
 //+------------------------------------------------------------------+
 void CheckH1InvalidationRule(int sessionIndex)
   {
+   if(!InpEnableH1Invalidation)
+      return;
+
    if(!gSessions[sessionIndex].initialized)
       return;
 
@@ -2575,17 +2579,17 @@ void TryExecuteEntryOnM1(int sessionIndex)
    if(!gSessions[sessionIndex].obSetupActive || gSessions[sessionIndex].obDirection==DIR_NONE)
       return;
 
-   int closedM15SinceOB = 0;
-   for(int shift=1; shift<=20; shift++)
+   int closedM15SinceSetup = 0;
+   for(int shift=1; shift<=InpOBEntryWindowCandles+2; shift++)
      {
       datetime barTime;
       double open,high,low,close;
       if(!GetCandle(gSymbol,PERIOD_M15,shift,barTime,open,high,low,close))
          break;
-      if(barTime<=gSessions[sessionIndex].obSourceBarTime)
+      if(barTime<=gSessions[sessionIndex].setupLockedBarTime)
          break;
-      closedM15SinceOB++;
-      if(closedM15SinceOB>=8)
+      closedM15SinceSetup++;
+      if(closedM15SinceSetup>=InpOBEntryWindowCandles)
         {
          gSessions[sessionIndex].obSetupActive   = false;
          gSessions[sessionIndex].obDirection     = DIR_NONE;
@@ -2593,7 +2597,8 @@ void TryExecuteEntryOnM1(int sessionIndex)
          gSessions[sessionIndex].obLow           = 0.0;
          gSessions[sessionIndex].obHigh          = 0.0;
          gSessions[sessionIndex].obSourceBarTime = 0;
-         VerboseLog(sessionIndex,"OB setup expired after 8 closed M15 candles.");
+         VerboseLog(sessionIndex,"OB setup expired after "+IntegerToString(InpOBEntryWindowCandles)+" closed M15 candles from setup candle.");
+         UpdateSessionState(sessionIndex,SESSION_EXPIRED,"Reason: No retrace within allowed candles");
          return;
         }
      }
@@ -2646,10 +2651,10 @@ void TryExecuteEntryOnM1(int sessionIndex)
    if(slPrice<=0.0)
       return;
 
-   int openTradeSessions = CountOpenTradeSessions();
-   if(openTradeSessions>=InpMaxConcurrentTrades)
+   int openTrades = CountOpenPositions();
+   if(openTrades>=InpMaxConcurrentTrades)
      {
-      VerboseLog(sessionIndex,"Max concurrent trade cap reached. OpenTradeSessions="+IntegerToString(openTradeSessions)+
+      VerboseLog(sessionIndex,"Max concurrent trade cap reached. OpenTrades="+IntegerToString(openTrades)+
           " Cap="+IntegerToString(InpMaxConcurrentTrades)+". Entry attempt skipped; OB setup remains active.");
       return;
      }
@@ -2669,6 +2674,47 @@ void TryExecuteEntryOnM1(int sessionIndex)
 //+------------------------------------------------------------------+
 //| Expert initialization                                             |
 //+------------------------------------------------------------------+
+void RecoverSessionTradesFromHistory()
+  {
+   datetime nowServer = TimeTradeServer();
+   int      nyH,nyM;
+   datetime nyToday;
+   if(!GetNYComponents(nowServer,nyH,nyM,nyToday))
+      return;
+   if(!HistorySelect(nyToday-2*86400,nowServer))
+      return;
+
+   int deals = HistoryDealsTotal();
+   for(int i=0;i<deals;i++)
+     {
+      ulong dealTicket = HistoryDealGetTicket(i);
+      if(dealTicket==0) continue;
+      if(HistoryDealGetString(dealTicket,DEAL_SYMBOL)!=gSymbol) continue;
+      if((ulong)HistoryDealGetInteger(dealTicket,DEAL_MAGIC)!=InpMagicNumber) continue;
+      if((int)HistoryDealGetInteger(dealTicket,DEAL_ENTRY)!=(int)DEAL_ENTRY_IN) continue;
+
+      string cmt = HistoryDealGetString(dealTicket,DEAL_COMMENT);
+      int tagPos = StringFind(cmt,"CRT_S");
+      if(tagPos<0) continue;
+      int sIdx = (int)StringToInteger(StringSubstr(cmt,tagPos+5,1)) - 1;
+      if(sIdx<0 || sIdx>=SESSION_COUNT) continue;
+
+      datetime dealTime = (datetime)HistoryDealGetInteger(dealTicket,DEAL_TIME);
+      int      dH,dM;
+      datetime dealNYDate;
+      if(!GetNYComponents(dealTime,dH,dM,dealNYDate)) continue;
+      if(dealNYDate!=gSessions[sIdx].nyDate) continue;
+
+      gSessions[sIdx].tradeExecutedToday = true;
+      gSessions[sIdx].tradeNYDate        = dealNYDate;
+      gSessions[sIdx].tradeOrderTicket   = (ulong)HistoryDealGetInteger(dealTicket,DEAL_ORDER);
+      gSessions[sIdx].tradePositionId    = (ulong)HistoryDealGetInteger(dealTicket,DEAL_POSITION_ID);
+      gSessions[sIdx].lastTradeDirection = ((ENUM_DEAL_TYPE)HistoryDealGetInteger(dealTicket,DEAL_TYPE)==DEAL_TYPE_BUY ? DIR_BUY : DIR_SELL);
+      gSessions[sIdx].lifecycleState     = TRADE_EXECUTED;
+      Log(sIdx,"Recovered trade after restart. PositionId="+IntegerToString((int)gSessions[sIdx].tradePositionId));
+     }
+  }
+
 int OnInit()
   {
    gSymbol = _Symbol;
@@ -2677,6 +2723,7 @@ int OnInit()
 
    RefreshOffsets();
    gEAInitServerTime = TimeTradeServer();
+   gRecoveryDone = false;
    gWasTerminalConnected = (TerminalInfoInteger(TERMINAL_CONNECTED)==1);
    gLastDailySummaryNYDate = 0;
 
@@ -2733,6 +2780,12 @@ void OnTick()
    // Update ranges based on server/NY time
    UpdateSessionRanges();
 
+   if(!gRecoveryDone && gSessions[0].nyDate!=0)
+     {
+      RecoverSessionTradesFromHistory();
+      gRecoveryDone = true;
+     }
+
    // Manage open trades (TP1 -> BE)
    ManageOpenTrades();
 
@@ -2756,7 +2809,7 @@ void OnTick()
       if(s==4 && !InpEnableSession5) continue;
       if(s==5 && !InpEnableSession6) continue;
 
-      // Check if any SL was hit for this session and enforce safety rules
+      / Check if any SL was hit for this session and enforce safety rules
       UpdateSLStateFromHistory(s);
 
       if(gSessions[s].allTradingDisabled)
