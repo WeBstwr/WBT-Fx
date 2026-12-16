@@ -28,6 +28,13 @@ input int     InpOBEntryWindowCandles     = 8;      // Closed M15 candles after 
 input bool    InpEnableH1Invalidation     = false;  // Cancel setup if price touches session H1 high/low after setup lock
 input bool    InpDisableTradingAfterSL    = true;   // Disable all trades after SL hit (default: true)
 input bool    InpVerboseLogging       = true;       // Verbose logging to Experts log
+input bool    InpDrawOnChart          = true;       // Draw session levels/zones/trades on chart
+input int     InpChartKeepDays        = 3;          // Delete drawings older than N NY days
+input color   InpColorH1Range         = clrDodgerBlue;
+input color   InpColorMicroRange      = clrOrange;
+input color   InpColorOB              = clrMediumPurple;
+input color   InpColorSL              = clrRed;
+input color   InpColorTP              = clrLimeGreen;
 // Note: Time handling is now UTC-based and deterministic. These inputs are kept for backward compatibility
 // but are NOT used in time logic. All time conversions use ServerTimeToUTC() -> UTCToNYTime() flow.
 input bool    InpAutoServerToNYOffset     = true;   // [DEPRECATED - UTC-based time handling used instead]
@@ -151,6 +158,11 @@ struct SessionState
    int      lockedDirection;
    bool     lockedIsReversal;
    datetime setupLockedBarTime;
+
+   // Chart-only metadata; never used by trading decisions.
+   datetime chartSwingBarTime;
+   double   chartSwingPrice;
+   int      chartSwingDirection;
 
    // logging throttle
    datetime lastLoggedNYDate;
@@ -381,6 +393,254 @@ string FormatNYTime()
 string SessionTag(int sessionIndex)
   {
    return("S"+IntegerToString(sessionIndex+1));
+  }
+
+//+------------------------------------------------------------------+
+//| Chart drawing helpers (best-effort visual layer only)            |
+//+------------------------------------------------------------------+
+string ChartDateTag(datetime nyDate)
+  {
+   MqlDateTime stamp;
+   TimeToStruct(nyDate,stamp);
+   return(StringFormat("%04d%02d%02d",stamp.year,stamp.mon,stamp.day));
+  }
+
+string ChartObjectName(int sessionIndex,string type)
+  {
+   return("CRT6S_"+SessionTag(sessionIndex)+"_"+
+          ChartDateTag(gSessions[sessionIndex].nyDate)+"_"+type);
+  }
+
+bool DrawRect(string name,datetime time1,double price1,datetime time2,double price2,color clr,bool filled=false)
+  {
+   if(!InpDrawOnChart)
+      return(false);
+   if(ObjectFind(0,name)<0 && !ObjectCreate(0,name,OBJ_RECTANGLE,0,time1,price1,time2,price2))
+      return(false);
+   ObjectMove(0,name,0,time1,price1);
+   ObjectMove(0,name,1,time2,price2);
+   ObjectSetInteger(0,name,OBJPROP_COLOR,(long)(filled ? ColorToARGB(clr,80) : clr));
+   ObjectSetInteger(0,name,OBJPROP_STYLE,STYLE_SOLID);
+   ObjectSetInteger(0,name,OBJPROP_WIDTH,1);
+   ObjectSetInteger(0,name,OBJPROP_FILL,filled);
+   ObjectSetInteger(0,name,OBJPROP_BACK,true);
+   return(true);
+  }
+
+bool DrawLine(string name,datetime time1,double price1,datetime time2,double price2,color clr,ENUM_LINE_STYLE style=STYLE_SOLID,int width=1,bool rayRight=false)
+  {
+   if(!InpDrawOnChart)
+      return(false);
+   if(ObjectFind(0,name)<0 && !ObjectCreate(0,name,OBJ_TREND,0,time1,price1,time2,price2))
+      return(false);
+   ObjectMove(0,name,0,time1,price1);
+   ObjectMove(0,name,1,time2,price2);
+   ObjectSetInteger(0,name,OBJPROP_COLOR,clr);
+   ObjectSetInteger(0,name,OBJPROP_STYLE,style);
+   ObjectSetInteger(0,name,OBJPROP_WIDTH,width);
+   ObjectSetInteger(0,name,OBJPROP_RAY_RIGHT,rayRight);
+   return(true);
+  }
+
+bool DrawLabel(string name,datetime time,double price,string label,color clr)
+  {
+   if(!InpDrawOnChart)
+      return(false);
+   if(ObjectFind(0,name)<0 && !ObjectCreate(0,name,OBJ_TEXT,0,time,price))
+      return(false);
+   ObjectMove(0,name,0,time,price);
+   ObjectSetString(0,name,OBJPROP_TEXT,label);
+   ObjectSetInteger(0,name,OBJPROP_COLOR,clr);
+   ObjectSetInteger(0,name,OBJPROP_FONTSIZE,8);
+   ObjectSetInteger(0,name,OBJPROP_ANCHOR,ANCHOR_LEFT_UPPER);
+   return(true);
+  }
+
+bool DrawArrow(string name,datetime time,double price,bool up,color clr)
+  {
+   if(!InpDrawOnChart)
+      return(false);
+   if(ObjectFind(0,name)<0 && !ObjectCreate(0,name,OBJ_ARROW,0,time,price))
+      return(false);
+   ObjectMove(0,name,0,time,price);
+   ObjectSetInteger(0,name,OBJPROP_ARROWCODE,(up ? 233 : 234));
+   ObjectSetInteger(0,name,OBJPROP_COLOR,clr);
+   ObjectSetInteger(0,name,OBJPROP_WIDTH,1);
+   return(true);
+  }
+
+void DrawH1Range(int sessionIndex,datetime h1BarTime)
+  {
+   if(!InpDrawOnChart)
+      return;
+   int secondsToEnd = (gSessionConfigs[sessionIndex].tradeStartHour-
+                       gSessionConfigs[sessionIndex].rangeHour+2)*3600+
+                      gSessionConfigs[sessionIndex].tradeStartMinute*60;
+   datetime endTime = h1BarTime+secondsToEnd;
+   DrawRect(ChartObjectName(sessionIndex,"H1"),h1BarTime,gSessions[sessionIndex].high8,
+            endTime,gSessions[sessionIndex].low8,InpColorH1Range,false);
+   DrawLabel(ChartObjectName(sessionIndex,"H1_LABEL"),h1BarTime,gSessions[sessionIndex].high8,
+             SessionTag(sessionIndex)+" H1",InpColorH1Range);
+   ChartRedraw();
+  }
+
+void DrawMicroRange(int sessionIndex)
+  {
+   if(!InpDrawOnChart || gSessions[sessionIndex].microRangeBarTime==0)
+      return;
+   datetime startTime = gSessions[sessionIndex].microRangeBarTime;
+   datetime endTime   = startTime+15*60;
+   DrawRect(ChartObjectName(sessionIndex,"MICRO"),startTime,gSessions[sessionIndex].high9_15,
+            endTime,gSessions[sessionIndex].low9_15,InpColorMicroRange,false);
+   DrawLine(ChartObjectName(sessionIndex,"MICRO_HIGH"),startTime,gSessions[sessionIndex].high9_15,
+            endTime,gSessions[sessionIndex].high9_15,InpColorMicroRange,STYLE_DOT,1,true);
+   DrawLine(ChartObjectName(sessionIndex,"MICRO_LOW"),startTime,gSessions[sessionIndex].low9_15,
+            endTime,gSessions[sessionIndex].low9_15,InpColorMicroRange,STYLE_DOT,1,true);
+   ChartRedraw();
+  }
+
+void DrawBreakout(int sessionIndex,string detail)
+  {
+   if(!InpDrawOnChart || gSessions[sessionIndex].lastProcessedBarTime==0)
+      return;
+   datetime barTime = gSessions[sessionIndex].lastProcessedBarTime;
+   int shift = iBarShift(gSymbol,PERIOD_M15,barTime,true);
+   if(shift<0)
+      return;
+   bool isBuy = (StringFind(detail,"BUY")>=0);
+   bool reversal = (StringFind(detail,"Reversal")>=0);
+   double high = iHigh(gSymbol,PERIOD_M15,shift);
+   double low  = iLow(gSymbol,PERIOD_M15,shift);
+   if(high<=0.0 || low<=0.0)
+      return;
+   string kind = (reversal ? "Reversal " : "Breakout ")+(isBuy ? "BUY" : "SELL");
+   double markerPrice = (isBuy ? low-5*gPoint : high+5*gPoint);
+   string type = "SIGNAL_"+(isBuy ? "BUY" : "SELL");
+   color markerColor = (isBuy ? InpColorTP : InpColorSL);
+   DrawArrow(ChartObjectName(sessionIndex,type),barTime,markerPrice,isBuy,markerColor);
+   DrawLabel(ChartObjectName(sessionIndex,type+"_LABEL"),barTime,markerPrice,kind,markerColor);
+   ChartRedraw();
+  }
+
+void DrawOrderBlock(int sessionIndex,datetime endTime)
+  {
+   if(!InpDrawOnChart || gSessions[sessionIndex].obSourceBarTime==0)
+      return;
+   DrawRect(ChartObjectName(sessionIndex,"OB"),gSessions[sessionIndex].obSourceBarTime,
+            gSessions[sessionIndex].obHigh,endTime,gSessions[sessionIndex].obLow,InpColorOB,true);
+   DrawLabel(ChartObjectName(sessionIndex,"OB_LABEL"),gSessions[sessionIndex].obSourceBarTime,
+             gSessions[sessionIndex].obHigh,SessionTag(sessionIndex)+" OB "+
+             DirectionLabel(gSessions[sessionIndex].obDirection),InpColorOB);
+   ChartRedraw();
+  }
+
+void DrawTradeVisuals(int sessionIndex,int direction,datetime entryTime,double entryPrice,double slPrice,double tpPrice)
+  {
+   if(!InpDrawOnChart)
+      return;
+   datetime lineEnd = entryTime+2*3600;
+   bool isBuy = (direction==DIR_BUY);
+   color entryColor = (isBuy ? InpColorTP : InpColorSL);
+   DrawArrow(ChartObjectName(sessionIndex,"ENTRY"),entryTime,entryPrice,isBuy,entryColor);
+   DrawLabel(ChartObjectName(sessionIndex,"ENTRY_LABEL"),entryTime,entryPrice,
+             SessionTag(sessionIndex)+" "+DirectionLabel(direction)+" entry",entryColor);
+   DrawLine(ChartObjectName(sessionIndex,"SL"),entryTime,slPrice,lineEnd,slPrice,InpColorSL,STYLE_SOLID,1,true);
+   DrawLine(ChartObjectName(sessionIndex,"TP"),entryTime,tpPrice,lineEnd,tpPrice,InpColorTP,STYLE_SOLID,1,true);
+   DrawLabel(ChartObjectName(sessionIndex,"SL_LABEL"),lineEnd,slPrice,"SL "+DoubleToString(slPrice,gDigits),InpColorSL);
+   DrawLabel(ChartObjectName(sessionIndex,"TP_LABEL"),lineEnd,tpPrice,"TP "+DoubleToString(tpPrice,gDigits),InpColorTP);
+   if(gSessions[sessionIndex].chartSwingBarTime>0)
+     {
+      bool swingIsLow = (gSessions[sessionIndex].chartSwingDirection==DIR_BUY);
+      DrawArrow(ChartObjectName(sessionIndex,"SWING"),gSessions[sessionIndex].chartSwingBarTime,
+                gSessions[sessionIndex].chartSwingPrice,!swingIsLow,InpColorSL);
+     }
+   ChartRedraw();
+  }
+
+void DrawTradeResult(int sessionIndex,datetime closeTime,double closePrice,bool tpHit)
+  {
+   if(!InpDrawOnChart || closeTime==0)
+      return;
+   string slName = ChartObjectName(sessionIndex,"SL");
+   string tpName = ChartObjectName(sessionIndex,"TP");
+   if(ObjectFind(0,slName)>=0)
+     {
+      ObjectMove(0,slName,1,closeTime,ObjectGetDouble(0,slName,OBJPROP_PRICE,1));
+      ObjectSetInteger(0,slName,OBJPROP_RAY_RIGHT,false);
+     }
+   if(ObjectFind(0,tpName)>=0)
+     {
+      ObjectMove(0,tpName,1,closeTime,ObjectGetDouble(0,tpName,OBJPROP_PRICE,1));
+      ObjectSetInteger(0,tpName,OBJPROP_RAY_RIGHT,false);
+     }
+   string slLabel = ChartObjectName(sessionIndex,"SL_LABEL");
+   string tpLabel = ChartObjectName(sessionIndex,"TP_LABEL");
+   if(ObjectFind(0,slLabel)>=0)
+      ObjectMove(0,slLabel,0,closeTime,ObjectGetDouble(0,slLabel,OBJPROP_PRICE,0));
+   if(ObjectFind(0,tpLabel)>=0)
+      ObjectMove(0,tpLabel,0,closeTime,ObjectGetDouble(0,tpLabel,OBJPROP_PRICE,0));
+   DrawLabel(ChartObjectName(sessionIndex,"RESULT"),closeTime,closePrice,
+             (tpHit ? "TP hit" : "SL hit"),(tpHit ? InpColorTP : InpColorSL));
+   ChartRedraw();
+  }
+
+string ShortChartReason(string reason)
+  {
+   string clean = StripReasonPrefix(reason);
+   if(StringFind(clean,"News")>=0 || StringFind(clean,"news")>=0)
+      return("News skip");
+   if(StringFind(clean,"H1 range touched")>=0)
+      return("H1 touched");
+   if(StringFind(clean,"No retrace")>=0)
+      return("OB expired");
+   if(StringFind(clean,"No setup")>=0)
+      return("No setup");
+   if(StringFind(clean,"started more")>=0)
+      return("Late start");
+   return(clean);
+  }
+
+void DrawTerminalStateLabel(int sessionIndex,string reason)
+  {
+   if(!InpDrawOnChart)
+      return;
+   double price = SymbolInfoDouble(gSymbol,SYMBOL_BID);
+   if(!MathIsValidNumber(price) || price<=0.0)
+      return;
+   DrawLabel(ChartObjectName(sessionIndex,"STATUS"),TimeTradeServer(),price,
+             SessionTag(sessionIndex)+" "+ShortChartReason(reason),InpColorSL);
+   ChartRedraw();
+  }
+
+void DeleteOldChartObjects(datetime nyDate)
+  {
+   if(!InpDrawOnChart)
+      return;
+   datetime cutoff = nyDate-MathMax(0,InpChartKeepDays)*86400;
+   MqlDateTime cutoffStamp;
+   TimeToStruct(cutoff,cutoffStamp);
+   int cutoffTag = cutoffStamp.year*10000+cutoffStamp.mon*100+cutoffStamp.day;
+   for(int i=ObjectsTotal(0,-1,-1)-1;i>=0;i--)
+     {
+      string name = ObjectName(0,i,-1,-1);
+      if(StringFind(name,"CRT6S_")!=0 || StringLen(name)<17)
+         continue;
+      int dateTag = (int)StringToInteger(StringSubstr(name,9,8));
+      if(dateTag>0 && dateTag<cutoffTag)
+         ObjectDelete(0,name);
+     }
+   ChartRedraw();
+  }
+
+void DeleteAllChartObjects()
+  {
+   for(int i=ObjectsTotal(0,-1,-1)-1;i>=0;i--)
+     {
+      string name = ObjectName(0,i,-1,-1);
+      if(StringFind(name,"CRT6S_")==0)
+         ObjectDelete(0,name);
+     }
+   ChartRedraw();
   }
 
 //+------------------------------------------------------------------+
@@ -701,6 +961,12 @@ void UpdateSessionState(int sessionIndex,SessionLifecycleState newState,string e
       return;
 
    gSessions[sessionIndex].lifecycleState = newState;
+   if(newState==MICRO_LOCKED)
+      DrawMicroRange(sessionIndex);
+   else if(newState==BREAKOUT_DETECTED)
+      DrawBreakout(sessionIndex,extraInfo);
+   else if(newState==SESSION_CANCELLED || newState==SESSION_SKIPPED || newState==SESSION_EXPIRED)
+      DrawTerminalStateLabel(sessionIndex,extraInfo);
    if(newState==SESSION_COMPLETED || newState==SESSION_CANCELLED ||
       newState==SESSION_SKIPPED || newState==SESSION_EXPIRED)
      {
@@ -1370,6 +1636,7 @@ void ResetSessionState(int sessionIndex,datetime nyDate)
          !gSessions[sessionIndex].newsBlocked &&
          !isTerminal)
         {
+         DrawOrderBlock(sessionIndex,TimeTradeServer());
          UpdateSessionState(sessionIndex,SESSION_EXPIRED,"Reason: No retrace within allowed candles");
         }
      }
@@ -1420,11 +1687,17 @@ void ResetSessionState(int sessionIndex,datetime nyDate)
    gSessions[sessionIndex].lockedDirection         = DIR_NONE;
    gSessions[sessionIndex].lockedIsReversal        = false;
    gSessions[sessionIndex].setupLockedBarTime      = 0;
+   gSessions[sessionIndex].chartSwingBarTime       = 0;
+   gSessions[sessionIndex].chartSwingPrice         = 0.0;
+   gSessions[sessionIndex].chartSwingDirection     = DIR_NONE;
    gSessions[sessionIndex].newsBlocked             = false;
    gSessions[sessionIndex].newsChecked             = false;
    gSessions[sessionIndex].newsSkipLogged          = false;
    gSessions[sessionIndex].newsBlockEventTimeNY    = 0;
    gSessions[sessionIndex].newsBlockEventName      = "";
+
+   if(sessionIndex==0)
+      DeleteOldChartObjects(nyDate);
 
    // Throttle session-start logging: only once per NY date.
    if(gSessions[sessionIndex].lastLoggedNYDate!=nyDate)
@@ -1511,6 +1784,7 @@ void UpdateSessionRanges()
                    " L="+DoubleToString(gSessions[s].low8,_Digits)+
                    " C="+DoubleToString(gSessions[s].close8,_Digits));
                UpdateSessionState(s,H1_LOCKED,"");
+               DrawH1Range(s,t);
               }
            }
         }
@@ -1635,6 +1909,7 @@ bool DefineM15OrderBlock(int sessionIndex,int direction,datetime signalBarTime)
    gSessions[sessionIndex].obHigh = h;
 
    gSessions[sessionIndex].obSetupActive     = true;
+   DrawOrderBlock(sessionIndex,t+InpOBEntryWindowCandles*15*60);
 
    VerboseLog(sessionIndex,"Defined M15 OB. Dir="+string(direction==DIR_BUY ? "BUY" : "SELL")+
        " OB["+DoubleToString(gSessions[sessionIndex].obLow,_Digits)+","+DoubleToString(gSessions[sessionIndex].obHigh,_Digits)+"]"+
@@ -1962,23 +2237,41 @@ bool GetRecentH1OB(int direction,double &obLow,double &obHigh)
 double CalculateStructuralSL(int sessionIndex,int direction,double entryPrice)
   {
    double sl=0.0;
+   gSessions[sessionIndex].chartSwingBarTime   = 0;
+   gSessions[sessionIndex].chartSwingPrice     = 0.0;
+   gSessions[sessionIndex].chartSwingDirection = DIR_NONE;
 
    // 1) Nearest valid M15 structure (swing high/low over recent bars)
    {
    const int lookback = 10;
    double highs[],lows[];
+   datetime swingTimes[];
       if(CopyHigh(gSymbol,PERIOD_M15,1,lookback,highs)==lookback &&
          CopyLow (gSymbol,PERIOD_M15,1,lookback,lows) ==lookback)
         {
    if(direction==DIR_BUY)
      {
-      double swingLow = lows[ArrayMinimum(lows,0,lookback)];
+      int swingIndex = ArrayMinimum(lows,0,lookback);
+      double swingLow = lows[swingIndex];
             sl = NormalizeDouble(swingLow-2*gPoint,gDigits);
+      if(CopyTime(gSymbol,PERIOD_M15,1,lookback,swingTimes)==lookback)
+        {
+         gSessions[sessionIndex].chartSwingBarTime   = swingTimes[swingIndex];
+         gSessions[sessionIndex].chartSwingPrice     = swingLow;
+         gSessions[sessionIndex].chartSwingDirection = DIR_BUY;
+        }
      }
          else if(direction==DIR_SELL)
      {
-      double swingHigh = highs[ArrayMaximum(highs,0,lookback)];
+      int swingIndex = ArrayMaximum(highs,0,lookback);
+      double swingHigh = highs[swingIndex];
             sl = NormalizeDouble(swingHigh+2*gPoint,gDigits);
+      if(CopyTime(gSymbol,PERIOD_M15,1,lookback,swingTimes)==lookback)
+        {
+         gSessions[sessionIndex].chartSwingBarTime   = swingTimes[swingIndex];
+         gSessions[sessionIndex].chartSwingPrice     = swingHigh;
+         gSessions[sessionIndex].chartSwingDirection = DIR_SELL;
+        }
            }
         }
    }
@@ -2190,6 +2483,8 @@ void UpdateSLStateFromHistory(int sessionIndex)
    bool   closeIsSL  = false;
    bool   closeIsTP  = false;
    double closeProfit = 0.0;
+   datetime closeTime = 0;
+   double closePrice = 0.0;
 
    int deals = HistoryDealsTotal();
    for(int i=deals-1;i>=0;i--)
@@ -2218,6 +2513,8 @@ void UpdateSLStateFromHistory(int sessionIndex)
             double swap       = HistoryDealGetDouble(dealTicket,DEAL_SWAP);
             double commission = HistoryDealGetDouble(dealTicket,DEAL_COMMISSION);
             closeProfit = profit + swap + commission;
+            closeTime   = (datetime)HistoryDealGetInteger(dealTicket,DEAL_TIME);
+            closePrice  = HistoryDealGetDouble(dealTicket,DEAL_PRICE);
             if(closeIsSL)
                gSessions[sessionIndex].lastTradeWasSL = true;
             break;
@@ -2238,7 +2535,12 @@ void UpdateSLStateFromHistory(int sessionIndex)
       else if(closeIsSL)
          closeMsg = "SL Hit\nLoss: -"+pctStr;
       if(closeMsg!="")
+        {
+         bool alreadyCompleted = (gSessions[sessionIndex].lifecycleState==SESSION_COMPLETED);
          UpdateSessionState(sessionIndex,SESSION_COMPLETED,closeMsg);
+         if(!alreadyCompleted)
+            DrawTradeResult(sessionIndex,closeTime,closePrice,closeIsTP);
+        }
      }
 
    if(gSessions[sessionIndex].lastTradeWasSL)
@@ -2402,6 +2704,10 @@ bool OpenTrade(int sessionIndex,int direction,double entryPrice,double slPrice)
        " SL="+DoubleToString(slPrice,_Digits)+
        " TP="+DoubleToString(tpPrice,_Digits));
 
+   DrawOrderBlock(sessionIndex,TimeTradeServer());
+   double chartEntryPrice = (res1.price>0.0 ? res1.price : entryPrice);
+   DrawTradeVisuals(sessionIndex,direction,TimeTradeServer(),chartEntryPrice,slPrice,tpPrice);
+
    // Mark that a trade has been executed for this NY session/day
    gSessions[sessionIndex].tradeExecutedToday = true;
    gSessions[sessionIndex].tradeNYDate        = gSessions[sessionIndex].nyDate;
@@ -2549,6 +2855,7 @@ void CheckH1InvalidationRule(int sessionIndex)
    gSessions[sessionIndex].h1InvalidatedToday = true;
 
    // Cancel any active OB setup and disable further trading for the session.
+   DrawOrderBlock(sessionIndex,TimeTradeServer());
    gSessions[sessionIndex].obSetupActive      = false;
    gSessions[sessionIndex].obDirection        = DIR_NONE;
    gSessions[sessionIndex].obIsReversal       = false;
@@ -2591,6 +2898,7 @@ void TryExecuteEntryOnM1(int sessionIndex)
       closedM15SinceSetup++;
       if(closedM15SinceSetup>=InpOBEntryWindowCandles)
         {
+         DrawOrderBlock(sessionIndex,TimeTradeServer());
          gSessions[sessionIndex].obSetupActive   = false;
          gSessions[sessionIndex].obDirection     = DIR_NONE;
          gSessions[sessionIndex].obIsReversal    = false;
@@ -2748,6 +3056,8 @@ int OnInit()
 //+------------------------------------------------------------------+
 void OnDeinit(const int reason)
   {
+   if(reason!=REASON_CHARTCHANGE && reason!=REASON_PARAMETERS)
+      DeleteAllChartObjects();
    VerboseLog("EA deinitialized. Reason code="+IntegerToString(reason));
   }
 
@@ -2809,7 +3119,7 @@ void OnTick()
       if(s==4 && !InpEnableSession5) continue;
       if(s==5 && !InpEnableSession6) continue;
 
-      / Check if any SL was hit for this session and enforce safety rules
+      // Check if any SL was hit for this session and enforce safety rules
       UpdateSLStateFromHistory(s);
 
       if(gSessions[s].allTradingDisabled)
